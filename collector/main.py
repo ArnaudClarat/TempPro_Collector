@@ -100,7 +100,7 @@ async def main():
         measure_parser.database_queue = database.db_queue
         watchdog.database_queue = database.db_queue
         measure_parser.buckets_manager.database_queue = database.db_queue
-        measure_parser.buckets_manager.on_catchup_needed = watchdog.follow_up_history
+        watchdog.sensors_behind = measure_parser.buckets_manager.sensors_behind
 
         # Concurrently fire pipeline background processing threads
         db_worker_task = asyncio.create_task(database.db_worker())

@@ -12,6 +12,7 @@ class Watchdog:
         self.registry = registry
         self.boxcode = "6459"
         self._catchup_tasks: dict[str, asyncio.Task] = {}
+        self.sensors_behind: dict[str, Sensor] = {}
 
     async def start_worker(self) -> None:
         """
@@ -46,6 +47,7 @@ class Watchdog:
         try:
             while True:
                 await asyncio.sleep(1.0)
+                await self._process_pending_catchups()
                 now_datetime = datetime.now(timezone.utc)
                 # Nightly window processing clock evaluator
                 if (
@@ -135,13 +137,13 @@ class Watchdog:
             if not records:
                 logging.info(f"[RECOVERY] No historical flash records captured for sensor in {sensor.location_name} ({ble_id}).")
                 sensor.history_catchup_completed = True
-                sensor.history_cursor_timestamp = datetime.now()
+                sensor.history_cursor_timestamp = datetime.now_utc()
                 return
 
             ratio = minutes_to_fetch / elapsed_fetch if elapsed_fetch > 0 else 0
 
-            logging.info(f"[BENCHMARK] Fetch terminé en {elapsed_fetch:.2f} secondes pour {minutes_to_fetch} minutes demandées.")
-            logging.info(f"[BENCHMARK] Vitesse estimée : {ratio:.1f} minutes de données récupérées par seconde réelle.")
+            logging.info(f"[BENCHMARK] Fetch completed in {elapsed_fetch:.2f} seconds for {minutes_to_fetch} requested minutes.")
+            logging.info(f"[BENCHMARK] Estimated speed: {ratio:.1f} minutes of data retrieved per second of real time.")
 
             buffer: list[Measure] = []
             for dt, temp, hum in records:
@@ -160,7 +162,6 @@ class Watchdog:
                 try:
                     await self.database_queue.put(buffer)
                     sensor.history_catchup_completed=True
-                    history_cursor_timestamp = datetime.now()
                 except Exception as db_err:
                     logging.warning(f"[RECOVERY] Non-blocking database return notification: {db_err}")
 
@@ -272,3 +273,10 @@ class Watchdog:
             self._run_history_catchup(sensor),
             name=f"history-catchup-{sensor.ble_id}"
         )
+
+    async def _process_pending_catchups(self) -> None:
+        for ble_id, sensor in list(self.sensors_behind.items()):
+            self.sensors_behind.pop(ble_id, None)
+            if sensor.history_catchup_completed:
+                continue
+            await self.follow_up_history(sensor)

@@ -237,7 +237,6 @@ class Database:
 
                     except Exception as e:
                         logging.error("[DB WORKER] An internal error occurred.")
-                        raise e
                     finally:
                         self.db_queue.task_done()
                         
