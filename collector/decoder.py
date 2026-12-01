@@ -12,7 +12,7 @@ class MeasureParser:
         self.registry = registry
         self.buckets_manager = None
 
-    def decode_tp357(self, manufacturer_id: int, payload: bytes) -> Dict[str, Any]:
+    def _decode_tp357s(self, manufacturer_id: int, payload: bytes) -> Dict[str, Any]:
         """
         Decodes raw BLE manufacturer data bytes into standard numerical metrics.
         Utilizes binary unpacking via struct for optimal performance.
@@ -39,7 +39,7 @@ class MeasureParser:
                 packet = await self.raw_data_queue.get()
                 try:
                     # Decode the raw bytes into human-readable metrics
-                    decoded = self.decode_tp357(packet['manufacturer_id'], packet['payload'])
+                    decoded = self._decode_tp357s(packet['manufacturer_id'], packet['payload'])
                     ble_id = packet['ble_id']
                     if not ble_id or not re.match(r"^[0-9A-Fa-f]{4}$", str(ble_id)):
                         logging.warning(f"[DECODER] Ignored packet with missing or empty ble_id: {packet}")
