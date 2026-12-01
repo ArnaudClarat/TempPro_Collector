@@ -13,6 +13,7 @@ class Watchdog:
         self.boxcode = "6459"
         self._catchup_tasks: dict[str, asyncio.Task] = {}
         self.sensors_behind: dict[str, Sensor] = {}
+        self._ble_fetch_lock = asyncio.Lock()
 
     async def start_worker(self) -> None:
         """
@@ -37,6 +38,7 @@ class Watchdog:
         for sensor in mapping:
             cursor = timestamps_by_ble_id.get(sensor.ble_id)
             if cursor is None:
+                sensor.history_catchup_completed = True
                 continue
             sensor.history_cursor_timestamp = (
                 cursor.replace(tzinfo=timezone.utc)
@@ -127,11 +129,13 @@ class Watchdog:
             start_fetch = time.perf_counter()
             timeout = 600.0
             try:
-                raw_responses = await process_devices(
-                    devices=device, live=False, db_path=None, incremental=False,
-                    count=minutes_to_fetch, overlap=0, timeout=timeout, scan_timeout=5.0,
-                    parallelism=1, force=False, max_fetch_count=0, verbose=False
-                )
+                async with self._ble_fetch_lock:
+                    raw_responses = await process_devices(
+                        devices=device, live=False, db_path=None, incremental=False,
+                        count=minutes_to_fetch, overlap=0, timeout=timeout, scan_timeout=5.0,
+                        parallelism=1, force=False, max_fetch_count=0, verbose=False,
+                        ble_scanner=self.ble_scanner.bleak_scanner if self.ble_scanner else None
+                    )
             except Exception as fetch_err:
                 logging.warning(f"[RECOVERY] Sensor {ble_id} link dropped or unreachable: {fetch_err}")
                 return
@@ -149,7 +153,7 @@ class Watchdog:
             if not records:
                 logging.info(f"[RECOVERY] No historical flash records captured for sensor in {sensor.location.name} ({ble_id}).")
                 sensor.history_catchup_completed = True
-                sensor.history_cursor_timestamp = datetime.now_utc()
+                sensor.history_cursor_timestamp = now_utc
                 return
 
             ratio = minutes_to_fetch / elapsed_fetch if elapsed_fetch > 0 else 0
@@ -174,12 +178,11 @@ class Watchdog:
                 try:
                     for measure in buffer:
                         await self.database_queue.put(measure)
-                        sensor.history_catchup_completed=True
+                    sensor.history_cursor_timestamp = now_utc
+                    sensor.history_catchup_completed=True
+                
                 except Exception as db_err:
                     logging.warning(f"[RECOVERY] Non-blocking database return notification: {db_err}")
-
-            sensor.history_cursor_timestamp = now_utc
-            sensor.history_catchup_completed = True
         
         except Exception as e:
             logging.error(f"[RECOVERY] Startup sync evaluation collapsed: {e}")

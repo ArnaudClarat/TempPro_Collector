@@ -97,9 +97,8 @@ class SensorRegistry:
                         ble_id=ble_id,
                         mac_address=mac_address or "",
                         location=Location(None, "Unknown"),
-                        has_data_gap=False,
                         last_ble_received_monotonic=None,
-                        history_catchup_completed=False
+                        history_catchup_completed=True
                     )
                     mapping_data.append(sensor)
 

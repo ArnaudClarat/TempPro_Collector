@@ -10,7 +10,6 @@ services:
       - .env
 
     environment:
-      TZ: Europe/Brussels
       DBUS_SYSTEM_BUS_ADDRESS: unix:path=/run/dbus/system_bus_socket
 
     volumes:

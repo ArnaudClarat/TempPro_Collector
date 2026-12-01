@@ -31,6 +31,10 @@ class BleScanner:
     def __init__(self):
         self._scanner: Optional[BleakScanner] = None
 
+    @property
+    def bleak_scanner(self) -> Optional[BleakScanner]:
+        return self._scanner
+
     def callback(self, device, advertisement_data):
         """
         Filters incoming BLE advertisements from ThermoPro sensors and processes payloads.
@@ -65,56 +69,37 @@ class BleScanner:
                 logger.info(f"[CALLBACK] Verified packet captured for sensor: {ble_id} -> Pushing to decoder queue.")
                 measure_parser.raw_data_queue.put_nowait(packet)
 
-    async def start_scanning(self, stop_event: asyncio.Event) -> None:
+    async def start_scanning(self) -> None:
         """
-        Mounts the BleakScanner context manager onto the processing loop thread.
+        Starts the persistent BLE advertisement scanner.
         """
         self._scanner = BleakScanner(detection_callback=self.callback)
         logger.info("[SYSTEM] BLE Ingestion Engine online. Monitoring background packets...")
         await self._scanner.start()
-        await stop_event.wait()
-        await self._scanner.stop()
+
+    async def stop_scanning(self) -> None:
+        """
+        Stops the persistent BLE advertisement scanner.
+        """
+        if self._scanner is not None:
+            await self._scanner.stop()
+            self._scanner = None
+            logger.info("[SYSTEM] BLE scanner stopped")
 
 async def main():
     """
     Main pipeline entrypoint provisioning pools and background streaming threads.
-    Features an auto-restart loop to bypass Windows 11 hardware scanning timeout constraints.
     """
 
-    logger.info(f"Active mode : [{EXECUTION_MODE}] (Ctrl+C to terminate)")
+    logger.info(f"[SYSTEM] Active mode : [{EXECUTION_MODE}] (Ctrl+C to terminate)")
 
     db_worker_task = None
     decoder_task = None
     watchdog_task = None
     stop_event = asyncio.Event()
 
-    # Initialize data infrastructure according to selected execution criteria
-    if EXECUTION_MODE != "OFFLINE_SIMULATION":
-        database.registry = sensor_registry
-
-        await database.get_conn()
-        await sensor_registry.load_mapping()
-
-        measure_parser.buckets_manager = buckets_manager
-        measure_parser.database_queue = database.db_queue
-        watchdog.database_queue = database.db_queue
-        measure_parser.buckets_manager.database_queue = database.db_queue
-        watchdog.sensors_behind = measure_parser.buckets_manager.sensors_behind
-
-        # Concurrently fire pipeline background processing threads
-        db_worker_task = asyncio.create_task(database.db_worker())
-        decoder_task = asyncio.create_task(measure_parser.decoder_loop())
-        watchdog_task = asyncio.create_task(watchdog.start_worker())
-
-        def handle_task_result(t: asyncio.Task):
-            if not t.cancelled() and t.exception():
-                logger.error(f"[TASK CRASH] Background task {t.get_name()} collapsed: {t.exception()}", exc_info=t.exception())
-
-        db_worker_task.add_done_callback(handle_task_result)
-        decoder_task.add_done_callback(handle_task_result)
-        watchdog_task.add_done_callback(handle_task_result)
-
-        await asyncio.sleep(0.5) 
+    scanner = BleScanner()
+    watchdog.ble_scanner = scanner
 
     def ask_for_shutdown():
         logger.info("[SYSTEM] Intercepted Ctrl+C signal! Releasing main thread for cleanup...")
@@ -126,14 +111,41 @@ async def main():
         loop.add_signal_handler(signal.SIGINT, ask_for_shutdown)
         loop.add_signal_handler(signal.SIGTERM, ask_for_shutdown)
 
-    # Mount the BleakScanner context manager
-    scanner = BleScanner()
+    def handle_task_result(t: asyncio.Task):
+            if not t.cancelled() and t.exception():
+                logger.error(
+                    f"[TASK CRASH] Background task {t.get_name()} collapsed: {t.exception()}",
+                    exc_info=t.exception()
+                )
     try:
-        await scanner.start_scanning(stop_event)
+        if EXECUTION_MODE != "OFFLINE_SIMULATION":    
+            database.registry = sensor_registry
+    
+            await database.get_conn()
+            await sensor_registry.load_mapping()
+    
+            measure_parser.buckets_manager = buckets_manager
+            measure_parser.database_queue = database.db_queue
+            watchdog.database_queue = database.db_queue
+            measure_parser.buckets_manager.database_queue = database.db_queue
+            watchdog.sensors_behind = measure_parser.buckets_manager.sensors_behind
+    
+            # Concurrently fire pipeline background processing threads
+            db_worker_task = asyncio.create_task(database.db_worker())
+            decoder_task = asyncio.create_task(measure_parser.decoder_loop())
+    
+            db_worker_task.add_done_callback(handle_task_result)
+            decoder_task.add_done_callback(handle_task_result)
+
+        await scanner.start_scanning()
+
+        if EXECUTION_MODE != "OFFLINE_SIMULATION":
+            watchdog_task = asyncio.create_task(watchdog.start_worker())
+            watchdog_task.add_done_callback(handle_task_result)
+
         await stop_event.wait()
 
     except KeyboardInterrupt:
-        # Fallback for Windows CLI manual interruption
         ask_for_shutdown()
 
     except Exception as runtime_error:
@@ -142,6 +154,9 @@ async def main():
     finally:
         # Trigger clean shutdown loop
         logger.info("[SYSTEM] Shutdown instruction detected. Tearing down background tasks...")
+
+        if scanner is not None:
+            await scanner.stop_scanning()
 
         if watchdog_task is not None:
             watchdog_task.cancel()
