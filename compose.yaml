@@ -1,0 +1,22 @@
+services:
+  temppro-collector:
+    build: .
+    container_name: temppro-collector
+    restart: unless-stopped
+
+    network_mode: host
+
+    env_file:
+      - .env
+
+    environment:
+      TZ: Europe/Brussels
+      DBUS_SYSTEM_BUS_ADDRESS: unix:path=/run/dbus/system_bus_socket
+
+    volumes:
+      - ./collector:/app/collector
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket:ro
+
+    init: true
+    stop_signal: SIGINT
+    stop_grace_period: 30s
