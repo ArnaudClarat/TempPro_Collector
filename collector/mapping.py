@@ -1,5 +1,6 @@
 import asyncio, json, logging
 from typing import List
+from datetime import datetime
 
 from models import Sensor, Location
 
@@ -107,19 +108,29 @@ class SensorRegistry:
 
             return sensor
 
+    async def assign_sensor_location(
+        self, sensor_id: int, location: Location, effective_at: datetime
+    ) -> None:
+        await self.load_mapping()
+
+        current_location = await self.db.assign_sensor_location(
+            sensor_id, location, effective_at
+        )
+
+        async with self._lock_mapping:
+            sensor = next(
+                (s for s in self._mapping_cache if s.db_id == sensor_id),
+                None
+            )
+
+            if sensor is not None:
+                sensor.location = current_location
+
     async def evict_sensor(self, sensor: Sensor) -> None:
         async with self._lock_mapping:
             if sensor in self._mapping_cache:
                 self._mapping_cache.remove(sensor)
                 logging.warning(f"[MAPPING] Sensor {sensor.ble_id} (ID: {sensor.db_id}) evicted from cache.")
-
-    async def toggle_data_gap(self, sensor: Sensor) -> None:
-        """
-        Updates the data gap state flag for a specific tracked sensor in memory.
-        """
-        async with self._lock_mapping:
-            if sensor in self._mapping_cache:
-                sensor.has_data_gap = not sensor.has_data_gap
 
     async def get_sensors(self) -> List[Sensor]:
         """
