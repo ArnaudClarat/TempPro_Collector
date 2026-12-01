@@ -1,7 +1,5 @@
-import os, sys, time, asyncio, logging
+import sys, time, asyncio, logging
 from datetime import datetime, timezone
-from pathlib import Path
-from dotenv import load_dotenv
 from bleak import BleakScanner
 from typing import Optional
 
@@ -38,7 +36,7 @@ class BleScanner:
         Filters incoming BLE advertisements from ThermoPro sensors and processes payloads.
         """
         # Quick guard clause: filter out any device that isn't a ThermoPro 357S
-        if "TP357S" not in (device.name or ""): #Replace by "8AE3" for test sensor only
+        if "TP357S" not in (device.name or ""):
             return
 
         # Extract manufacturer payload (skip empty background advertisements safely)
@@ -88,6 +86,7 @@ async def main():
     db_worker_task = None
     decoder_task = None
     watchdog_task = None
+    stop_event = asyncio.Event()
 
     # Initialize data infrastructure according to selected execution criteria
     if EXECUTION_MODE != "OFFLINE_SIMULATION":
@@ -117,8 +116,6 @@ async def main():
 
         await asyncio.sleep(0.5) 
 
-    stop_event = asyncio.Event()
-
     def ask_for_shutdown():
         logger.info("[SYSTEM] Intercepted Ctrl+C signal! Releasing main thread for cleanup...")
         stop_event.set()
@@ -146,14 +143,24 @@ async def main():
         # Trigger clean shutdown loop
         logger.info("[SYSTEM] Shutdown instruction detected. Tearing down background tasks...")
 
-        tasks_to_cancel = [t for t in [watchdog_task, decoder_task, db_worker_task] if t is not None]
-        if tasks_to_cancel:
-            for task in tasks_to_cancel:
-                task.cancel()
-            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+        if watchdog_task is not None:
+            watchdog_task.cancel()
+            await asyncio.gather(watchdog_task, return_exceptions=True)
+            await watchdog.stop()
+
+        if decoder_task is not None:
+            await measure_parser.raw_data_queue.join()
+            decoder_task.cancel()
+            await asyncio.gather(decoder_task, return_exceptions=True)
+
+        if db_worker_task is not None:
+            await database.db_queue.join()
+            db_worker_task.cancel()
+            await asyncio.gather(db_worker_task, return_exceptions=True)
 
         if EXECUTION_MODE != "OFFLINE_SIMULATION":
             await database.close_db()
+            
         logger.info("Subsystems terminated cleanly.")
 
 if __name__ == "__main__":

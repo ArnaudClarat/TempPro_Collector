@@ -28,5 +28,6 @@ migration.sql
 temp.*
 test.*
 *.txt
+!requirements.txt
 *.zip
 *.rar

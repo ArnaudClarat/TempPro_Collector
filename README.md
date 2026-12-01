@@ -2,7 +2,7 @@
 
 ## Overview
 
-**TempPro Collector** is a lightweight Python service that collects temperature and humidity data from ThermoPro TP357 Bluetooth Low Energy (BLE) sensors and prepares it for storage in a PostgreSQL database and visualization in Grafana.
+**TempPro Collector** is a lightweight Python service that collects temperature and humidity data from ThermoPro TP357S Bluetooth Low Energy (BLE) sensors and prepares it for storage in a PostgreSQL database and visualization in Grafana.
 
 It was built as a minimal, reliable pipeline for real-time environmental monitoring.
 
@@ -48,9 +48,9 @@ Grafana Dashboard
 ---
 
 ## Installation
-
+1. Install dependencies:
 ```bash
-pip install bleak psycopg2-binary
+pip install -r requirements.txt
 ```
 
 ---
@@ -60,7 +60,7 @@ pip install bleak psycopg2-binary
 ### Run collector
 
 ```bash
-python main.py
+python ./collector/main.py
 ```
 
 Expected output:
@@ -75,16 +75,7 @@ Scan BLE en cours... (Ctrl+C pour arrêter)
 
 ## Sensor Mapping
 
-Sensors are identified using their hardware ID:
-
-```python
-SENSOR_MAP = {
-    "3DE5": "Kitchen",
-    "8AE3": "Bedroom children"
-}
-```
-
-You can rename sensors freely without affecting historical data.
+Sensors are identified using their hardware BLE ID. Sensor names and location assignments are managed through the database.
 
 ---
 
@@ -129,7 +120,6 @@ Each measurement contains:
 
 ## Future Improvements
 
-* Batch inserts to database
 * MQTT support
 * InfluxDB compatibility
 * Web dashboard for sensor status

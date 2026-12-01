@@ -3,17 +3,24 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List
 
+@dataclass(slots=True)
+class Location:
+    """
+    Represents the location where is assigned a sensor.
+    """
+    db_id: int = None
+    name: str = None
 
 @dataclass(slots=True)
 class Sensor:
     """
-    Represents a raw environmental reading collected from a ThermoPro S-Series hardware sensor.
-    Optimized with slots to minimize memory footprint during high-volume GATT historical backlogs.
+    Represents the internal hardware configuration and registered database identity
+    of a physical sensor.
     """
     ble_id: str
     db_id: int = None
     mac_address: str = None
-    location_name: str = None
+    location: Location = None
     last_ble_received_monotonic: float = None
     history_cursor_timestamp: datetime = None
     has_data_gap: bool = False
@@ -23,8 +30,8 @@ class Sensor:
 @dataclass(slots=True)
 class Measure:
     """
-    Represents the internal hardware configuration and registered database identity
-    of a physical deployment site.
+    Represents a raw environmental reading collected from a ThermoPro S-Series hardware sensor.
+    Optimized with slots to minimize memory footprint during high-volume GATT historical backlogs.
     """
     time: datetime
     temperature: float
@@ -33,7 +40,6 @@ class Measure:
     sensor: Sensor = None
     ble_id: str = None
     battery_raw: int = None
-
 
 @dataclass(slots=True)
 class Bucket:

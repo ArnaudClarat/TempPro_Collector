@@ -60,6 +60,18 @@ class Watchdog:
         except asyncio.CancelledError:
             raise
 
+    async def stop(self) -> None:
+        """Cancels all pending historical recovery tasks."""
+        tasks = list(self._catchup_tasks.values())
+
+        for task in tasks:
+            task.cancel()
+
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        logging.info("[WATCHDOG] All recovery tasks stopped.")
+
     async def _process_nightly_recovery(self) -> None:
         """
         Private chronological task invoking targeted active dumps on standard data holes.
@@ -82,7 +94,7 @@ class Watchdog:
         from pytp357s.fetcher import process_devices
         from models import Measure
 
-        logging.info(f"[RECOVERY] Initiating history catchup sequence for {sensor.location_name}...")
+        logging.info(f"[RECOVERY] Initiating history catchup sequence for {sensor.location.name}...")
 
         # Dynamic timezone extraction from system environment
         local_tz = get_local_timezone()
@@ -110,7 +122,7 @@ class Watchdog:
             minutes_to_fetch = int((now_utc - last_utc).total_seconds() / 60)
             device = {ble_id: {"mac": mac_address}}
 
-            logging.info(f"[RECOVERY] Submitting pipeline to fetch past {minutes_to_fetch} minutes from {sensor.location_name} ({ble_id})")
+            logging.info(f"[RECOVERY] Submitting pipeline to fetch past {minutes_to_fetch} minutes from {sensor.location.name} ({ble_id})")
 
             start_fetch = time.perf_counter()
             timeout = 600.0
@@ -130,12 +142,12 @@ class Watchdog:
 
             if not result or getattr(result, "status", "error") == "error":
                 reason = getattr(result, "message", "Timeout/No response received.")
-                logging.warning(f"[RECOVERY] Skipping {sensor.location_name} ({ble_id}) (Unreachable or out of range after {timeout}s. Reason: {reason})")
+                logging.warning(f"[RECOVERY] Skipping {sensor.location.name} ({ble_id}) (Unreachable or out of range after {timeout}s. Reason: {reason})")
                 return
 
             records = result.data if (hasattr(result, "data") and result.data is not None) else []
             if not records:
-                logging.info(f"[RECOVERY] No historical flash records captured for sensor in {sensor.location_name} ({ble_id}).")
+                logging.info(f"[RECOVERY] No historical flash records captured for sensor in {sensor.location.name} ({ble_id}).")
                 sensor.history_catchup_completed = True
                 sensor.history_cursor_timestamp = datetime.now_utc()
                 return
@@ -158,10 +170,11 @@ class Watchdog:
                 ))
 
             if buffer:
-                logging.info(f"[RECOVERY] Flushing {len(buffer)} object measures to DB for {sensor.location_name} ({ble_id})...")
+                logging.info(f"[RECOVERY] Flushing {len(buffer)} object measures to DB for {sensor.location.name} ({ble_id})...")
                 try:
-                    await self.database_queue.put(buffer)
-                    sensor.history_catchup_completed=True
+                    for measure in buffer:
+                        await self.database_queue.put(measure)
+                        sensor.history_catchup_completed=True
                 except Exception as db_err:
                     logging.warning(f"[RECOVERY] Non-blocking database return notification: {db_err}")
 
@@ -240,7 +253,8 @@ class Watchdog:
                         if buffer:
                             logging.info(f"[IRM] Successfully parsed {len(buffer)} records. Flushing to database...")
                             try:
-                                await self.database_queue.put(buffer)
+                                for measure in buffer:
+                                    await self.database_queue.put(measure)
                             except Exception as db_err:
                                 logging.warning(f"[IRM] Non-blocking database insertion warning: {db_err}")
                         else:

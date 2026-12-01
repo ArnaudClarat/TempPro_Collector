@@ -1,7 +1,7 @@
-import time, asyncio, json, logging
-from typing import List, Any, Optional
+import asyncio, json, logging
+from typing import List
 
-from models import Sensor
+from models import Sensor, Location
 
 class SensorRegistry:
     def __init__(self, database_batcher):
@@ -57,7 +57,7 @@ class SensorRegistry:
                             db_id=db_id,
                             ble_id=ble_id,
                             mac_address=mac_address,
-                            location_name=location_name,
+                            location=Location(db_id = location_id, name = location_name),
                             has_data_gap=False,
                             last_ble_received_monotonic=None,
                             history_catchup_completed=False
@@ -96,7 +96,7 @@ class SensorRegistry:
                         db_id=db_id,
                         ble_id=ble_id,
                         mac_address=mac_address or "",
-                        location_name="Unknown",
+                        location=Location(None, "Unknown"),
                         has_data_gap=False,
                         last_ble_received_monotonic=None,
                         history_catchup_completed=False

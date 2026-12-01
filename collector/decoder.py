@@ -1,8 +1,7 @@
-import struct, asyncio, logging, re, time
+import struct, asyncio, logging, re
 from typing import Dict, Any
-from datetime import datetime
 
-from models import Measure, Sensor
+from models import Measure
 from buckets import BucketsManager
 
 
@@ -39,7 +38,6 @@ class MeasureParser:
                 # Wait for a raw packet from the scanner callback
                 packet = await self.raw_data_queue.get()
                 try:
-                    # Import for the queue
                     # Decode the raw bytes into human-readable metrics
                     decoded = self.decode_tp357(packet['manufacturer_id'], packet['payload'])
                     ble_id = packet['ble_id']

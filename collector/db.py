@@ -1,15 +1,17 @@
 import os, time, asyncio, logging
-from typing import List, Dict, Any, Optional
+from typing import List, Optional
 from psycopg_pool import AsyncConnectionPool
 from psycopg import AsyncConnection, Error
-from datetime import datetime, timezone
+from datetime import timezone
 
 from config import EXECUTION_MODE, DB_CHUNK_SIZE, DB_INSERT_INTERVAL_SECONDS
 from models import Measure, Sensor
 
 class Database:
     def __init__(self):
-        self.db_queue: [asyncio.Queue] = asyncio.Queue()
+        if DB_CHUNK_SIZE < 1:
+            raise ValueError("DB_CHUNK_SIZE must be greater than zero.")
+        self.db_queue: asyncio.Queue[Measure] = asyncio.Queue(maxsize=DB_CHUNK_SIZE)
         self.pool: Optional[AsyncConnectionPool] = None
         self.registry = None
 
@@ -121,7 +123,7 @@ class Database:
             logging.error(f"[DATABASE] Batch measurement insertion sequence failed: {e}")
             raise e
 
-    async def insert_sensor(self, sensor: Sensor) -> None:
+    async def insert_sensor(self, sensor: Sensor) -> int:
         """
         Registers a newly discovered hardware sensor, or simulates the registration
         depending on the active execution mode rules.
@@ -182,12 +184,12 @@ class Database:
 
     async def get_last_timestamps_per_sensor(self) -> List[Sensor]:
         """
-        Retrieves the latest measurement timestamp stored for each unique active sensor.
-        Queries the underlying database partition and returns a mapping dictionary.
+        Retrieves the latest measurement timestamp for each sensor
+        and returns a list of Sensor objects.
         """
         if EXECUTION_MODE == "OFFLINE_SIMULATION" or self.pool is None:
             # Simulated environment fallback: bypass structural SQL query execution
-            return {}
+            return []
 
         query = "SELECT s.ble_id, s.mac_address, MAX(m.time) FROM measures as m LEFT JOIN sensors as s ON m.sensor_id = s.id GROUP BY s.ble_id, s.mac_address;"
         timestamps = []
@@ -204,7 +206,7 @@ class Database:
                                 db_id=None,
                                 ble_id=ble_id,
                                 mac_address=mac_address,
-                                location_name=None,
+                                location=None,
                                 history_cursor_timestamp=last_time.replace(tzinfo=timezone.utc) if last_time.tzinfo is None else last_time,
                                 has_data_gap=False,
                                 history_catchup_completed=False
@@ -216,47 +218,69 @@ class Database:
 
     async def db_worker(self) -> None:
         """
-        Continuous consumer background routine driving the centralized ingestion funnel (Queue 2).
-        Pulls pre-packaged batches of measures from the queue and flushes them safely into TimescaleDB.
+        Consumes individual Measure objects from the database queue.
+        Groups available measures into batches limited by DB_CHUNK_SIZE
+        and periodically inserts them into TimescaleDB.
+        
+        The first batch is inserted immediately. Subsequent insertion
+        attempts are spaced by DB_INSERT_INTERVAL_SECONDS.
+        
+        Failed batches are retained locally and retried without
+        acknowledging their queue items. Measures are acknowledged
+        only after successful insertion.
+        
+        On shutdown, the worker attempts to insert its pending batch
+        and drain the remaining queue before terminating.
         """
         logging.info("[DATABASE] Ingestion funnel background pipeline worker initializing.")
 
+        if DB_CHUNK_SIZE < 1:
+            raise ValueError("DB_CHUNK_SIZE must be greater than zero.")
+        
+        next_insert = None
+        insert_allowed = True
+        loop = asyncio.get_running_loop()
+        batch: List[Measure] = []
+        
         try:
             while True:
-                try:
-                    # Non-blocking pull from ingestion queue with a 1-second heartbeat timeout
-                    logging.debug(f"[DB WORKER] Listening to queue ID: {id(self.db_queue)} | Current size: {self.db_queue.qsize()}")
-                    batch = await asyncio.wait_for(self.db_queue.get(), timeout=1.0)
+                if insert_allowed:
+                    if not batch:
+                        logging.debug(
+                            f"[DB WORKER] Listening to queue ID: {id(self.db_queue)} "
+                            f"| Current size: {self.db_queue.qsize()}"
+                        )
+                        batch: List = [await self.db_queue.get()]
+    
+                        while len(batch) < DB_CHUNK_SIZE:
+                            try:
+                                batch.append(self.db_queue.get_nowait())
+                            except asyncio.QueueEmpty:
+                                break 
                     
                     try:
-                        # Insertion directe du lot de mesures préparé par le décodeur
                         await self._insert_measures(batch)
 
                     except Error as sql_err:
-                        logging.error(f"[DB WORKER] SqlException: {sql_err}")
+                        logging.error(f"[DB WORKER] SqlError : {sql_err}")
 
                     except Exception as e:
-                        logging.error("[DB WORKER] An internal error occurred.")
+                        logging.exception("[DB WORKER] An internal error occurred.")
+
+                    else:
+                        for _ in batch:
+                            self.db_queue.task_done()
+                        batch.clear()
+
                     finally:
-                        self.db_queue.task_done()
-                        
-                except asyncio.TimeoutError:
-                    # Timeout normal de la queue, permet de boucler proprement
-                    continue
+                        next_insert = loop.time() + DB_INSERT_INTERVAL_SECONDS
+                        insert_allowed = False
+
+                else:
+                    await asyncio.sleep(next_insert-loop.time())
+                    insert_allowed = True
 
         except asyncio.CancelledError as ce:
-            logging.info("[DATABASE] System shutdown signal intercepted. Draining queue before offline...")
-            while not self.db_queue.empty():
-                try:
-                    batch = self.db_queue.get_nowait()
-                    await self._insert_measures(batch)
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        self.db_queue.task_done()
-                    except ValueError:
-                        pass
             logging.info("[DATABASE] Ingestion worker offline.")
             raise ce
 

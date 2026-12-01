@@ -1,8 +1,6 @@
 import logging
-import statistics
-import asyncio
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Tuple, Optional
+from typing import Dict, Tuple
 
 from models import Measure, Bucket, Sensor
 
@@ -58,13 +56,14 @@ class BucketsManager:
     
                 sensor = getattr(measure, 'sensor', None)
                 if sensor and not getattr(sensor, 'history_catchup_completed', False):
-                    logging.warning(f"[BUCKETS] Skipping live bucket for {sensor.location_name} ({sensor.ble_id}) -> Catch-up not completed yet.")
+                    logging.warning(f"[BUCKETS] Skipping live bucket for {sensor.location.name} ({sensor.ble_id}) -> Catch-up not completed yet.")
                     self.sensors_behind[sensor.ble_id] = sensor
                 else:
                     rows.append(measure)
     
             if self.database_queue and rows:
-                await self.database_queue.put(rows)
+                for measure in rows:
+                    await self.database_queue.put(measure)
                 logging.debug(f"[BUCKETS] Flushed {len(rows)} aggregated minute(s) to database queue.")
         except Exception as e:
             logging.error(f"[BUCKETS] Error occured while closing finished minutes : {e}")
@@ -83,12 +82,13 @@ class BucketsManager:
                 
                 sensor = getattr(measure, 'sensor', None)
                 if sensor and not getattr(sensor, 'history_catchup_completed', False):
-                    logging.warning(f"[BUCKETS] Skipping shutdown bucket for {sensor.location_name} ({sensor.ble_id}) -> Catch-up not completed yet.")
+                    logging.warning(f"[BUCKETS] Skipping shutdown bucket for {sensor.location.name} ({sensor.ble_id}) -> Catch-up not completed yet.")
                 else:
                     rows.append(measure)
     
             if self.database_queue and rows:
-                await self.database_queue.put(rows)
+                for measure in rows:
+                    await self.database_queue.put(measure)
                 logging.info(f"[BUCKETS] Shutdown flush: {len(rows)} remaining bucket(s) flushed.")
             
             self._minute_buckets.clear()
