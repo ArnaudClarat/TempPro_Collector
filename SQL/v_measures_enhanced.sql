@@ -14,7 +14,7 @@ WITH base_data AS (
         ext.temp_ext_smoothed AS temp_ext
     FROM measures m
     JOIN sensors s ON m.sensor_id = s.id
-    JOIN sensor_assignments sa ON s.id = sa.sensor_id AND m."time" >= sa.assigned_at AND (sa.removed_at IS NULL OR m."time" <= sa.removed_at)
+    JOIN sensor_assignments sa ON s.id = sa.sensor_id AND m."time" >= sa.assigned_at AND (sa.removed_at IS NULL OR m."time" < sa.removed_at)
     JOIN locations l ON sa.location_id = l.id
     LEFT JOIN LATERAL (
         SELECT avg(m_ext.temperature) AS temp_ext_smoothed

@@ -43,9 +43,11 @@ class SensorRegistry:
                             sa.assigned_at,
                             sa.removed_at
                         FROM sensors s
-                        JOIN sensor_assignments sa ON s.id = sa.sensor_id
-                        JOIN locations l ON sa.location_id = l.id
-                        WHERE sa.removed_at IS NULL OR sa.removed_at > NOW();
+                        LEFT JOIN sensor_assignments sa
+                            ON s.id = sa.sensor_id
+                            AND sa.assigned_at <= NOW()
+                            AND (sa.removed_at IS NULL OR sa.removed_at > NOW())
+                        LEFT JOIN locations l ON sa.location_id = l.id;
                         """
                     )
                     rows = await cur.fetchall()
@@ -57,8 +59,7 @@ class SensorRegistry:
                             db_id=db_id,
                             ble_id=ble_id,
                             mac_address=mac_address,
-                            location=Location(db_id = location_id, name = location_name),
-                            has_data_gap=False,
+                            location=Location(db_id=location_id, name=location_name) if location_id is not None else None,
                             last_ble_received_monotonic=None,
                             history_catchup_completed=False
                         ))
@@ -92,14 +93,8 @@ class SensorRegistry:
                     sensor = Sensor(ble_id=ble_id, mac_address=mac_address)
                     db_id = await self.db.insert_sensor(sensor)
 
-                    sensor = Sensor(
-                        db_id=db_id,
-                        ble_id=ble_id,
-                        mac_address=mac_address or "",
-                        location=Location(None, "Unknown"),
-                        last_ble_received_monotonic=None,
-                        history_catchup_completed=True
-                    )
+                    sensor.db_id = db_id
+                    sensor.history_catchup_completed = Trues
                     mapping_data.append(sensor)
 
                     logging.warning(f"[MAPPING] Sensor {ble_id} registered with internal database ID: {db_id}")

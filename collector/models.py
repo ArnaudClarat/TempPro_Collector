@@ -20,7 +20,7 @@ class Sensor:
     ble_id: str
     db_id: int = None
     mac_address: str = None
-    location: Location = None
+    location: Location | None = None
     last_ble_received_monotonic: float = None
     history_cursor_timestamp: datetime = None
     has_data_gap: bool = False

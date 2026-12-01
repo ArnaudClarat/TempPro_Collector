@@ -56,7 +56,7 @@ class BucketsManager:
     
                 sensor = getattr(measure, 'sensor', None)
                 if sensor and not getattr(sensor, 'history_catchup_completed', False):
-                    logging.warning(f"[BUCKETS] Skipping live bucket for {sensor.location.name} ({sensor.ble_id}) -> Catch-up not completed yet.")
+                    logging.warning(f"[BUCKETS] Skipping live bucket for {sensor.location.name if sensor.location else 'Unassigned'} ({sensor.ble_id}) -> Catch-up not completed yet.")
                     self.sensors_behind[sensor.ble_id] = sensor
                 else:
                     rows.append(measure)
@@ -82,7 +82,7 @@ class BucketsManager:
                 
                 sensor = getattr(measure, 'sensor', None)
                 if sensor and not getattr(sensor, 'history_catchup_completed', False):
-                    logging.warning(f"[BUCKETS] Skipping shutdown bucket for {sensor.location.name} ({sensor.ble_id}) -> Catch-up not completed yet.")
+                    logging.warning(f"[BUCKETS] Skipping shutdown bucket for {sensor.location.name if sensor.location else 'Unassigned'} ({sensor.ble_id}) -> Catch-up not completed yet.")
                 else:
                     rows.append(measure)
     

@@ -19,6 +19,6 @@ CREATE OR REPLACE VIEW public.vw_environmental_metrics AS
  JOIN public.sensor_assignments sa 
    ON m.sensor_id = sa.sensor_id 
   AND m.time >= sa.assigned_at 
-  AND (sa.removed_at IS NULL OR m.time <= sa.removed_at)
+  AND (sa.removed_at IS NULL OR m.time < sa.removed_at)
  JOIN public.locations l 
    ON sa.location_id = l.id;

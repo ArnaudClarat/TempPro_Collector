@@ -5,7 +5,7 @@ from psycopg import AsyncConnection, Error
 from datetime import timezone
 
 from config import EXECUTION_MODE, DB_CHUNK_SIZE, DB_INSERT_INTERVAL_SECONDS
-from models import Measure, Sensor
+from models import Measure, Sensor, Location
 
 class Database:
     def __init__(self):
@@ -125,9 +125,10 @@ class Database:
 
     async def insert_sensor(self, sensor: Sensor) -> int:
         """
-        Registers a newly discovered hardware sensor, or simulates the registration
-        depending on the active execution mode rules.
-        """
+        Registers a newly discovered hardware sensor and creates its default location
+        and initial assignment in a single transaction.
+        Existing sensors without an assignment remain unassigned.
+        """        
         query = """
             INSERT INTO sensors (ble_id, mac_address)
             VALUES (%s, %s)
@@ -140,14 +141,41 @@ class Database:
         if EXECUTION_MODE in ("OFFLINE_SIMULATION", "MOCK_INSERT"):
             mock_query = query.strip()
             for b in bindings: mock_query = mock_query.replace("%s", repr(b), 1)
-            logging.info(f"[DB MOCK] Executing {mock_query}") #Remplace query par la query en remplacant les %s par les bindings.
+            logging.info(f"[DB MOCK] Executing {mock_query}")
+            sensor.location = Location(name=f"Sensor {sensor.ble_id}")
+            await self.insert_location(sensor.location)
             return int(time.time()) & 0xFFFF
 
         try:
             async with self.pool.connection() as conn:
-                async with conn.cursor() as cur:
-                    await cur.execute(query, bindings)
-                    sensor_id = (await cur.fetchone())[0]
+                async with conn.transaction():
+                    async with conn.cursor() as cur:
+                        await cur.execute(query, bindings)
+                        row = await cur.fetchone()
+
+                        if row is None:
+                            await cur.execute(
+                                """
+                                UPDATE sensors
+                                SET mac_address = %s
+                                WHERE ble_id = %s
+                                RETURNING id;
+                                """,
+                                bindings[::-1]
+                            )
+                            sensor_id = (await cur.fetchone())[0]
+                        else:
+                            sensor_id = row[0]
+                            sensor.location = Location(name=f"Sensor {sensor.ble_id}")
+                            await self.insert_location(sensor.location, cur)
+
+                            await cur.execute(
+                                """
+                                INSERT INTO sensor_assignements (sensor_id, location_id)
+                                VALUES (%s, %s);
+                                """,
+                                (sensor_id, sensor.location.db_id)
+                            )
 
             logging.info(f"[DATABASE Info] Registered new hardware signature {sensor.ble_id} with database reference ID: {sensor_id}")
             return sensor_id
@@ -288,3 +316,39 @@ class Database:
             logging.error(f"[DB WORKER FATAL] Unexpected queue loop error: {e}")
             raise e
 
+    async def insert_location(self, location: Location, cur=None) -> int:
+        """
+        Inserts a location into the database and updates its database ID.
+        An existing location with the same name is reused.
+        """
+        if EXECUTION_MODE in ("OFFLINE_SIMULATION", "MOCK_INSERT"):
+            logging.info(f"[DB MOCK] Simulated location insertion: {location.name}")
+            location.db_id = int(time.time()) & 0xFFFF
+            return location.db_id
+
+        if cur is None:
+            async with self.pool.connection() as conn:
+                async with conn.transaction():
+                    async with conn.cursor() as cur:
+                        return await self.insert_location(location, cur)
+
+        await cur.execute(
+            """
+            INSERT INTO locations (name)
+            VALUES (%s)
+            ON CONFLICT (name) DO NOTHING
+            RETURNING id;
+            """,
+            (location.name,)
+        )
+        row = await cur.fetchone()
+
+        if row is None:
+            await cur.execute(
+                "SELECT id FROM locations WHERE name = %s;",
+                (location.name,)
+            )
+            row = await cur.fetchone()
+
+        location.db_id = row[0]
+        return location.db_id
