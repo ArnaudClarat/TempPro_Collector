@@ -95,7 +95,7 @@ class SensorRegistry:
                     db_id = await self.db.insert_sensor(sensor)
 
                     sensor.db_id = db_id
-                    sensor.history_catchup_completed = Trues
+                    sensor.history_catchup_completed = True
                     mapping_data.append(sensor)
 
                     logging.warning(f"[MAPPING] Sensor {ble_id} registered with internal database ID: {db_id}")
@@ -108,9 +108,7 @@ class SensorRegistry:
 
             return sensor
 
-    async def assign_sensor_location(
-        self, sensor_id: int, location: Location, effective_at: datetime
-    ) -> None:
+    async def assign_sensor_location(self, sensor_id: int, location: Location, effective_at: datetime) -> None:
         await self.load_mapping()
 
         current_location = await self.db.assign_sensor_location(

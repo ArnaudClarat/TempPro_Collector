@@ -2,7 +2,6 @@ import time, asyncio, logging
 from datetime import datetime, timezone, timedelta
 
 from config import EXECUTION_MODE
-from timeutils import get_local_timezone
 from models import Sensor
 
 class Watchdog:
@@ -98,9 +97,6 @@ class Watchdog:
 
         logging.info(f"[RECOVERY] Initiating history catchup sequence for {sensor.location.name if sensor.location else 'Unassigned'}...")
 
-        # Dynamic timezone extraction from system environment
-        local_tz = get_local_timezone()
-
         try:
             now_utc = datetime.now(timezone.utc)
             mac_address = sensor.mac_address
@@ -163,7 +159,10 @@ class Watchdog:
 
             buffer: list[Measure] = []
             for dt, temp, hum in records:
-                utc_time = dt.replace(second=0, microsecond=0, tzinfo=local_tz).astimezone(timezone.utc)
+                if dt.tzinfo is None or dt.utcoffset() is None:
+                    raise ValueError(f"pytp357s returned a naive history timestamp: {dt!r}")
+
+                utc_time = dt.astimezone(timezone.utc)
                 buffer.append(Measure(
                     time=utc_time,
                     sensor= sensor,

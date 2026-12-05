@@ -39,6 +39,17 @@ class BleScanner:
         """
         Filters incoming BLE advertisements from ThermoPro sensors and processes payloads.
         """
+        if (device.address or "").upper() == "CE:DB:59:15:8A:E3":
+            logger.debug(
+                "[BLE DIAG] name=%r | local_name=%r | RSSI=%s | manufacturer_data=%s",
+                device.name,
+                advertisement_data.local_name,
+                getattr(advertisement_data, "rssi", None),
+                {
+                    f"0x{key:04X}": len(value)
+                    for key, value in advertisement_data.manufacturer_data.items()
+                }
+            )
         # Quick guard clause: filter out any device that isn't a ThermoPro 357S
         if "TP357S" not in (device.name or ""):
             return
@@ -73,7 +84,7 @@ class BleScanner:
         """
         Starts the persistent BLE advertisement scanner.
         """
-        self._scanner = BleakScanner(detection_callback=self.callback)
+        self._scanner = BleakScanner(detection_callback=self.callback, bluez={"filters": {"DuplicateData": True}})
         logger.info("[SYSTEM] BLE Ingestion Engine online. Monitoring background packets...")
         await self._scanner.start()
 
@@ -102,7 +113,7 @@ async def main():
     watchdog.ble_scanner = scanner
 
     def ask_for_shutdown():
-        logger.info("[SYSTEM] Intercepted Ctrl+C signal! Releasing main thread for cleanup...")
+        logger.warning("[SYSTEM] Intercepted Ctrl+C signal! Releasing main thread for cleanup...")
         stop_event.set()
 
     loop = asyncio.get_running_loop()

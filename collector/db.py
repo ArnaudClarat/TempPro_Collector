@@ -171,7 +171,7 @@ class Database:
 
                             await cur.execute(
                                 """
-                                INSERT INTO sensor_assignements (sensor_id, location_id)
+                                INSERT INTO sensor_assignments (sensor_id, location_id)
                                 VALUES (%s, %s);
                                 """,
                                 (sensor_id, sensor.location.db_id)
