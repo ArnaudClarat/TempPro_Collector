@@ -2,46 +2,86 @@
 -- CREATE DATABASE thermopro;
 -- \connect thermopro
 
--- Core Extensions
-CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
+-- TempPro Collector
+-- PostgreSQL 14 / TimescaleDB 2.19
+-- Schema for fresh installations.
+-- Existing databases must be upgraded through migrations.
 
--- 1. Locations Lookup Table
+-- Extensions
+CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+-- 1. Locations
 CREATE TABLE public.locations (
     id SERIAL PRIMARY KEY,
-    name VARCHAR(255) NOT NULL UNIQUE
+    name TEXT NOT NULL
 );
 
--- 2. Hardware Sensors Tracking Table
+-- Location names are unique regardless of capitalization.
+CREATE UNIQUE INDEX uq_locations_name_ci
+    ON public.locations (lower(name));
+
+-- 2. Hardware sensors
 CREATE TABLE public.sensors (
     id SERIAL PRIMARY KEY,
     ble_id VARCHAR(50) NOT NULL UNIQUE,
-    mac_address VARCHAR(17),
-    first_seen TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    last_seen TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    mac_address VARCHAR(17) UNIQUE
 );
 
--- 3. Temporal Assignments Junction Table (Handles room changes over time)
+-- 3. Temporal sensor assignments
 CREATE TABLE public.sensor_assignments (
     id SERIAL PRIMARY KEY,
-    sensor_id INT NOT NULL REFERENCES public.sensors(id) ON DELETE CASCADE,
-    location_id INT NOT NULL REFERENCES public.locations(id) ON DELETE CASCADE,
-    assigned_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    removed_at TIMESTAMP WITH TIME ZONE DEFAULT NULL
+    sensor_id INT NOT NULL
+        REFERENCES public.sensors(id) ON DELETE CASCADE,
+    location_id INT NOT NULL
+        REFERENCES public.locations(id) ON DELETE CASCADE,
+    assigned_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    removed_at TIMESTAMPTZ,
+
+    CONSTRAINT sensor_assignments_valid_period
+        CHECK (removed_at IS NULL OR removed_at > assigned_at),
+
+    CONSTRAINT sensor_assignments_sensor_no_overlap
+        EXCLUDE USING gist (
+            sensor_id WITH =,
+            tstzrange(assigned_at, removed_at, '[)') WITH &&
+        ),
+
+    CONSTRAINT sensor_assignments_location_no_overlap
+        EXCLUDE USING gist (
+            location_id WITH =,
+            tstzrange(assigned_at, removed_at, '[)') WITH &&
+        )
 );
 
--- 4. Time-Series Measures Table (TimescaleDB Core)
+-- Assignment lookup index
+CREATE INDEX idx_assignments_lookup
+    ON public.sensor_assignments (sensor_id, assigned_at, removed_at);
+
+-- 4. Measurements
 CREATE TABLE public.measures (
-    time TIMESTAMP WITH TIME ZONE NOT NULL,
-    sensor_id INT NOT NULL REFERENCES public.sensors(id) ON DELETE CASCADE,
-    temperature NUMERIC(4, 2) NOT NULL,
+    id SERIAL NOT NULL,
+    sensor_id INT NOT NULL
+        REFERENCES public.sensors(id) ON DELETE CASCADE,
+    time TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    temperature REAL NOT NULL,
     humidity INT NOT NULL,
-    battery_raw INT DEFAULT NULL,
-    PRIMARY KEY (time, sensor_id)
+    battery_raw INT,
+
+    PRIMARY KEY (id, time),
+    UNIQUE (sensor_id, time)
 );
 
--- 5. Convert to TimescaleDB Hypertable
-SELECT create_hypertable('public.measures', 'time', chunk_time_interval => INTERVAL '90 days');
+-- Convention: measures.time always contains a UTC timestamp,
+-- stored without timezone information.
+COMMENT ON COLUMN public.measures.time IS
+    'UTC timestamp stored without timezone information.';
 
--- 6. Performance Optimization Indexes
-CREATE INDEX idx_measures_sensor_time ON public.measures (sensor_id, time DESC);
-CREATE INDEX idx_assignments_lookup ON public.sensor_assignments (sensor_id, assigned_at, removed_at);
+-- 5. TimescaleDB hypertable
+SELECT create_hypertable(
+    'public.measures',
+    'time',
+    chunk_time_interval => INTERVAL '7 days',
+    create_default_indexes => TRUE
+);
