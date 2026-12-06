@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Connexion · TempPro</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="brand-mark">TP</div>
+    <p class="eyebrow">TEMPERATURE MONITORING</p>
+    <h1>TempPro</h1>
+    <p class="muted">Connecte-toi pour accéder au tableau de bord.</p>
+
+    {% if not auth_configured %}
+      <div class="notice notice-warning">
+        L'authentification n'est pas encore configurée. Ajoute <code>UI_PASSWORD_HASH</code> dans le fichier <code>.env</code>.
+      </div>
+    {% elif error %}
+      <div class="notice notice-error" role="alert">Identifiant ou mot de passe incorrect.</div>
+    {% endif %}
+
+    <form method="post" action="/login" class="login-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="username">Identifiant</label>
+      <input id="username" name="username" type="text" autocomplete="username" value="{{ username }}" required maxlength="256" {% if not auth_configured %}disabled{% endif %}>
+
+      <label for="password">Mot de passe</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024" {% if not auth_configured %}disabled{% endif %}>
+
+      <button type="submit" {% if not auth_configured %}disabled{% endif %}>Se connecter</button>
+    </form>
+    <p class="login-footnote">Accès privé · réseau Tailscale</p>
+  </main>
+</body>
+</html>

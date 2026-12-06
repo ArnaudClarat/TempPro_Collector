@@ -5,3 +5,5 @@ python-dotenv>=1.0.0
 aiohttp>=3.9.0
 tzdata
 pytp357s @ git+https://github.com/ArnaudClarat/pytp357s.git@695764263442e4f1b19c6a68f09282998bcb28cd
+Jinja2>=3.1.0
+argon2-cffi>=23.1.0

@@ -128,6 +128,20 @@ These scripts can be applied manually when needed. They are not included in the 
 
 ---
 
+---
+
+## Web Dashboard (optional)
+
+The optional Web dashboard is enabled with `UI_ENABLED=true`. Bind `UI_HOST` to the NAS Tailscale address (for example `100.89.205.95`) so it is not exposed on the LAN, and set `UI_PORT` to the chosen port. `UI_ALLOWED_HOSTS` must include the hostnames/IPs used in the browser.
+
+The dashboard requires two separate credentials: an Argon2 password hash for the Web login (`UI_PASSWORD_HASH`) and a dedicated PostgreSQL read-only role (`UI_DB_USER` / `UI_DB_PASSWORD`). Do not reuse the collector's `PG_USER` credentials. Provision the database role with `SQL/create_ui_role.sql`, then set its password interactively in `psql` with `\password tempro_ui`. Generate the Web password hash from inside the container with:
+
+```bash
+docker exec -it temppro-collector python -c "from argon2 import PasswordHasher; print(PasswordHasher().hash(input('Dashboard password: ')))"
+```
+
+Store the printed hash in `.env` as a single-quoted `UI_PASSWORD_HASH='...'` value. The dashboard exposes read-only sensor and measurement information; no sensor or assignment write routes are provided.
+
 ## Data Format
 
 Each measurement contains:
@@ -156,7 +170,6 @@ Each measurement contains:
 
 * MQTT support
 * InfluxDB compatibility
-* Web dashboard for sensor status
 * Better battery calibration model
 
 ---

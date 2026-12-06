@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="refresh" content="60">
+  <title>Tableau de bord · TempPro</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="TempPro accueil">
+        <span class="brand-mark">TP</span>
+        <span><strong>TempPro</strong><small>COLLECTOR</small></span>
+      </a>
+      <div class="topbar-actions">
+        <span class="user-label">{{ username }}</span>
+        <form method="post" action="/logout">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="button-quiet" type="submit">Déconnexion</button>
+        </form>
+      </div>
+    </header>
+
+    <main class="page-content">
+      <section class="page-heading">
+        <div>
+          <p class="eyebrow">SURVEILLANCE ENVIRONNEMENTALE</p>
+          <h1>Tableau de bord</h1>
+          <p class="muted">État des capteurs et dernières mesures enregistrées.</p>
+        </div>
+        <div class="refresh-indicator"><span class="pulse-dot"></span> Actualisation automatique · 60 s</div>
+      </section>
+
+      {% if error %}
+        <div class="notice notice-warning" role="status">
+          <strong>Données indisponibles</strong>
+          <span>{{ error }}</span>
+        </div>
+      {% else %}
+        <section class="metric-grid" aria-label="Indicateurs généraux">
+          <article class="metric-card">
+            <span class="metric-label">Capteurs enregistrés</span>
+            <strong class="metric-value">{{ data.summary.total_sensors }}</strong>
+            <span class="metric-hint">Matériel connu de TempPro</span>
+          </article>
+          <article class="metric-card">
+            <span class="metric-label">Capteurs assignés</span>
+            <strong class="metric-value">{{ data.summary.assigned_sensors }}</strong>
+            <span class="metric-hint">Avec un emplacement actuel</span>
+          </article>
+          <article class="metric-card">
+            <span class="metric-label">Mesures · 24 h</span>
+            <strong class="metric-value">{{ "{:,.0f}".format(data.summary.measurements_24h).replace(",", " ") }}</strong>
+            <span class="metric-hint">Enregistrées en base de données</span>
+          </article>
+          <article class="metric-card metric-card-wide">
+            <span class="metric-label">Dernière mesure reçue</span>
+            <strong class="metric-value metric-date">{{ data.summary.latest_measurement }}</strong>
+            <span class="metric-hint">Heure locale · {{ config_timezone|default("Europe/Brussels") }}</span>
+          </article>
+        </section>
+
+        <section class="section-heading">
+          <div>
+            <h2>Capteurs</h2>
+            <p class="muted">Une ligne par capteur, avec sa dernière mesure connue.</p>
+          </div>
+          <span class="section-count">{{ data.sensors|length }} capteur(s)</span>
+        </section>
+
+        <section class="table-card">
+          {% if data.sensors %}
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Emplacement</th>
+                    <th>Capteur</th>
+                    <th>Température</th>
+                    <th>Humidité</th>
+                    <th>Batterie brute</th>
+                    <th>Dernière mesure</th>
+                    <th>Réception</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for sensor in data.sensors %}
+                    <tr>
+                      <td><span class="location-name">{{ sensor.location_name }}</span></td>
+                      <td>
+                        <span class="sensor-id">{{ sensor.ble_id }}</span>
+                        {% if sensor.mac_address %}<small class="cell-subtext">{{ sensor.mac_address }}</small>{% endif %}
+                      </td>
+                      <td><strong class="reading reading-temperature">{{ sensor.temperature }}{% if sensor.temperature != "—" %}<span> °C</span>{% endif %}</strong></td>
+                      <td><strong class="reading">{{ sensor.humidity }}{% if sensor.humidity != "—" %}<span> %</span>{% endif %}</strong></td>
+                      <td>{% if sensor.battery_raw is not none %}<span class="raw-value">{{ sensor.battery_raw }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+                      <td>
+                        <span>{{ sensor.sample_time }}</span>
+                        <small class="cell-subtext">{{ sensor.age_label }}</small>
+                      </td>
+                      <td>
+                        {% if sensor.state == "recent" %}
+                          <span class="status-pill status-recent"><span></span> Récente</span>
+                        {% elif sensor.state == "stale" %}
+                          <span class="status-pill status-stale"><span></span> Ancienne</span>
+                        {% else %}
+                          <span class="status-pill status-unknown"><span></span> Aucune donnée</span>
+                        {% endif %}
+                      </td>
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+            <p class="table-footnote">Une mesure est considérée récente si elle date de moins de {{ data.stale_after_minutes }} minutes. La valeur de batterie reste brute, sans conversion en pourcentage.</p>
+          {% else %}
+            <div class="empty-state">
+              <span class="empty-icon">∿</span>
+              <strong>Aucun capteur enregistré</strong>
+              <p class="muted">Les capteurs apparaîtront ici après leur enregistrement par le collecteur.</p>
+            </div>
+          {% endif %}
+        </section>
+      {% endif %}
+
+      <footer class="page-footer">TempPro Collector <span>·</span> Interface en lecture seule</footer>
+    </main>
+  </div>
+</body>
+</html>

@@ -3,12 +3,13 @@ from datetime import datetime, timezone
 from bleak import BleakScanner
 from typing import Optional
 
-from config import EXECUTION_MODE, CURRENT_LOG_LEVEL
+from config import EXECUTION_MODE, CURRENT_LOG_LEVEL, UI_ENABLED, UI_PORT
 from decoder import MeasureParser
 from db import Database
 from mapping import SensorRegistry
 from watchdog import Watchdog
 from buckets import BucketsManager
+from interface import supervise_interface
 
 logging.basicConfig(
     level=CURRENT_LOG_LEVEL,
@@ -107,6 +108,7 @@ async def main():
     db_worker_task = None
     decoder_task = None
     watchdog_task = None
+    ui_task = None
     stop_event = asyncio.Event()
 
     scanner = BleScanner()
@@ -129,6 +131,15 @@ async def main():
                     exc_info=t.exception()
                 )
     try:
+        if UI_ENABLED:
+            ui_task = asyncio.create_task(
+                supervise_interface(stop_event, UI_PORT),
+                name="web-interface"
+            )
+            ui_task.add_done_callback(handle_task_result)
+        else:
+            logger.info("[UI] Web interface disabled (UI_ENABLED=false).")
+
         if EXECUTION_MODE != "OFFLINE_SIMULATION":    
             database.registry = sensor_registry
     
@@ -163,8 +174,12 @@ async def main():
         logger.error(f"[SYSTEM CRITICAL BREAKDOWN] Main loop collapsed unexpectedly: {runtime_error}")
 
     finally:
-        # Trigger clean shutdown loop
+        # Stop the Web interface first, before tearing down shared services.
         logger.info("[SYSTEM] Shutdown instruction detected. Tearing down background tasks...")
+
+        if ui_task is not None:
+            ui_task.cancel()
+            await asyncio.gather(ui_task, return_exceptions=True)
 
         if scanner is not None:
             await scanner.stop_scanning()

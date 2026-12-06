@@ -1,0 +1,513 @@
+import asyncio
+import hashlib
+import logging
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from aiohttp import web
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from psycopg.conninfo import make_conninfo
+from psycopg_pool import AsyncConnectionPool
+
+from config import (
+    LOCAL_TZ_NAME,
+    UI_ALLOWED_HOSTS,
+    UI_DB_PASSWORD,
+    UI_DB_USER,
+    UI_HOST,
+    UI_PASSWORD_HASH,
+    UI_PORT,
+    UI_SESSION_IDLE_MINUTES,
+    UI_SESSION_MAX_HOURS,
+    UI_STALE_AFTER_MINUTES,
+    UI_USERNAME,
+)
+
+
+logger = logging.getLogger("collector.ui")
+RESTART_DELAY_SECONDS = 5
+SESSION_COOKIE = "tempro_session"
+SESSION_COOKIE_PATH = "/"
+LOGIN_CSRF_LIFETIME_SECONDS = 600
+LOGIN_ATTEMPT_WINDOW_SECONDS = 300
+LOGIN_MAX_ATTEMPTS = 5
+
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATE_DIR = BASE_DIR / "templates"
+STATIC_DIR = BASE_DIR / "static"
+
+
+def _template_environment() -> Environment:
+    return Environment(
+        loader=FileSystemLoader(TEMPLATE_DIR),
+        autoescape=select_autoescape(("html", "xml")),
+        enable_async=True,
+    )
+
+
+def _session_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _local_time(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    try:
+        zone = ZoneInfo(LOCAL_TZ_NAME)
+    except ZoneInfoNotFoundError:
+        logger.warning("Unknown timezone %r; displaying dashboard timestamps in UTC.", LOCAL_TZ_NAME)
+        zone = timezone.utc
+    return value.astimezone(zone)
+
+
+def _relative_age(value: datetime | None, now: datetime) -> tuple[str, str]:
+    if value is None:
+        return "Aucune mesure", "unknown"
+
+    age = max(now - value, timedelta(0))
+    seconds = int(age.total_seconds())
+    if seconds < 60:
+        label = "À l'instant"
+    elif seconds < 3600:
+        label = f"Il y a {seconds // 60} min"
+    elif seconds < 86400:
+        hours, minutes = divmod(seconds // 60, 60)
+        label = f"Il y a {hours} h {minutes:02d}"
+    else:
+        label = f"Il y a {seconds // 86400} j"
+
+    state = "recent" if age <= timedelta(minutes=UI_STALE_AFTER_MINUTES) else "stale"
+    return label, state
+
+
+async def healthz(_request: web.Request) -> web.Response:
+    """Return the liveness status of the Web interface."""
+    return web.json_response({"status": "ok"})
+
+
+@web.middleware
+async def security_headers_middleware(request: web.Request, handler):
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        response = exc
+
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self'; script-src 'none'; img-src 'self' data:; "
+        "connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+    )
+    if request.path not in {"/healthz"} and not request.path.startswith("/static/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@web.middleware
+async def authentication_middleware(request: web.Request, handler):
+    host = request.host.partition(":")[0].strip("[]").lower()
+    if host not in UI_ALLOWED_HOSTS:
+        raise web.HTTPBadRequest(text="Unrecognised Host header.")
+
+    if request.method == "POST":
+        origin = request.headers.get("Origin")
+        if origin == "null":
+            # Opaque origins are accepted only on routes with their own CSRF token checks.
+            if request.path not in {"/login", "/logout"}:
+                raise web.HTTPForbidden(text="Origin validation failed.")
+        elif origin:
+            parsed_origin = urlsplit(origin)
+            if parsed_origin.scheme != "http" or parsed_origin.netloc.lower() != request.host.lower():
+                raise web.HTTPForbidden(text="Origin validation failed.")
+
+    if request.path == "/healthz" or request.path == "/login" or request.path.startswith("/static/"):
+        return await handler(request)
+
+    token = request.cookies.get(SESSION_COOKIE)
+    session = None
+    if token:
+        key = _session_key(token)
+        session = request.app["sessions"].get(key)
+        now = time.time()
+        if session is not None:
+            idle_expired = now - session["last_seen"] > UI_SESSION_IDLE_MINUTES * 60
+            absolute_expired = now - session["created_at"] > UI_SESSION_MAX_HOURS * 3600
+            if idle_expired or absolute_expired:
+                request.app["sessions"].pop(key, None)
+                session = None
+            else:
+                session["last_seen"] = now
+
+    if session is None:
+        raise web.HTTPFound(location="/login")
+
+    request["session"] = session
+    return await handler(request)
+
+
+def _new_login_csrf(app: web.Application) -> str:
+    now = time.time()
+    tokens = app["login_csrf"]
+    for token, expiry in list(tokens.items()):
+        if expiry < now:
+            tokens.pop(token, None)
+    token = secrets.token_urlsafe(24)
+    tokens[token] = now + LOGIN_CSRF_LIFETIME_SECONDS
+    return token
+
+
+def _failed_login_count(app: web.Application, remote: str) -> int:
+    now = time.time()
+    attempts = [
+        attempt
+        for attempt in app["login_attempts"].get(remote, [])
+        if now - attempt < LOGIN_ATTEMPT_WINDOW_SECONDS
+    ]
+    app["login_attempts"][remote] = attempts
+    return len(attempts)
+
+
+def _record_failed_login(app: web.Application, remote: str) -> None:
+    app["login_attempts"].setdefault(remote, []).append(time.time())
+
+
+def _prune_expired_sessions(app: web.Application, now: float) -> None:
+    idle_limit = UI_SESSION_IDLE_MINUTES * 60
+    absolute_limit = UI_SESSION_MAX_HOURS * 3600
+    for key, session in list(app["sessions"].items()):
+        if now - session["last_seen"] > idle_limit or now - session["created_at"] > absolute_limit:
+            app["sessions"].pop(key, None)
+
+
+def _verify_password(password_hash: str, password: str) -> bool:
+    try:
+        return PasswordHasher().verify(password_hash, password)
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        return False
+
+
+async def login_page(request: web.Request) -> web.Response:
+    csrf_token = _new_login_csrf(request.app)
+    template = request.app["templates"].get_template("login.html")
+    html = await template.render_async(
+        csrf_token=csrf_token,
+        error=request.query.get("error"),
+        username=UI_USERNAME,
+        auth_configured=bool(UI_PASSWORD_HASH),
+    )
+    return web.Response(text=html, content_type="text/html")
+
+
+async def login_submit(request: web.Request) -> web.Response:
+    try:
+        form = await request.post()
+    except (ValueError, web.HTTPRequestEntityTooLarge):
+        raise web.HTTPBadRequest(text="Invalid login request.")
+
+    csrf_token = str(form.get("csrf_token", ""))
+    expiry = request.app["login_csrf"].pop(csrf_token, None)
+    if expiry is None or expiry < time.time():
+        raise web.HTTPForbidden(text="Login form expired. Reload the page and try again.")
+
+    if not UI_PASSWORD_HASH:
+        raise web.HTTPServiceUnavailable(text="UI_PASSWORD_HASH is not configured.")
+
+    remote = request.remote or "unknown"
+    if _failed_login_count(request.app, remote) >= LOGIN_MAX_ATTEMPTS:
+        raise web.HTTPTooManyRequests(text="Too many login attempts. Try again in a few minutes.")
+
+    username = str(form.get("username", ""))[:256]
+    password = str(form.get("password", ""))[:1024]
+    loop = asyncio.get_running_loop()
+    password_ok = await loop.run_in_executor(None, _verify_password, UI_PASSWORD_HASH, password)
+
+    if username != UI_USERNAME or not password_ok:
+        _record_failed_login(request.app, remote)
+        raise web.HTTPFound(location="/login?error=1")
+
+    request.app["login_attempts"].pop(remote, None)
+    now = time.time()
+    _prune_expired_sessions(request.app, now)
+    session_token = secrets.token_urlsafe(32)
+    session = {
+        "created_at": now,
+        "last_seen": now,
+        "csrf_token": secrets.token_urlsafe(32),
+    }
+    request.app["sessions"][_session_key(session_token)] = session
+
+    response = web.HTTPFound(location="/")
+    response.set_cookie(
+        SESSION_COOKIE,
+        session_token,
+        max_age=UI_SESSION_MAX_HOURS * 3600,
+        httponly=True,
+        secure=False,  # HTTP is confined to the Tailscale interface; WireGuard encrypts tailnet traffic.
+        samesite="Strict",
+        path=SESSION_COOKIE_PATH,
+    )
+    return response
+
+
+async def logout(request: web.Request) -> web.Response:
+    try:
+        form = await request.post()
+    except (ValueError, web.HTTPRequestEntityTooLarge):
+        raise web.HTTPBadRequest(text="Invalid logout request.")
+
+    supplied_token = str(form.get("csrf_token", ""))
+    expected_token = request["session"]["csrf_token"]
+    if not secrets.compare_digest(supplied_token, expected_token):
+        raise web.HTTPForbidden(text="CSRF validation failed.")
+
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        request.app["sessions"].pop(_session_key(token), None)
+
+    response = web.HTTPFound(location="/login")
+    response.del_cookie(SESSION_COOKIE, path=SESSION_COOKIE_PATH)
+    return response
+
+
+async def _open_readonly_pool(app: web.Application) -> None:
+    if not UI_DB_USER or not UI_DB_PASSWORD:
+        app["db_error"] = "Compte PostgreSQL en lecture seule non configuré (UI_DB_USER / UI_DB_PASSWORD)."
+        logger.warning("[UI] Configure UI_DB_USER and UI_DB_PASSWORD for the dedicated read-only role.")
+        return
+
+    import os
+
+    conninfo = make_conninfo(
+        host=os.getenv("PG_HOST", "localhost"),
+        port=os.getenv("PG_PORT", "5432"),
+        dbname=os.getenv("PG_DB", "thermopro"),
+        user=UI_DB_USER,
+        password=UI_DB_PASSWORD,
+    )
+    pool = AsyncConnectionPool(conninfo=conninfo, min_size=1, max_size=2, open=False, timeout=5)
+    try:
+        await pool.open()
+        await pool.wait(timeout=5)
+    except Exception:
+        logger.exception("[UI] Read-only PostgreSQL connection failed.")
+        await pool.close()
+        app["db_error"] = "Connexion PostgreSQL indisponible. Vérifie le compte UI et consulte les logs."
+        return
+
+    app["db_pool"] = pool
+    app["db_error"] = None
+    logger.info("[UI] Connected to PostgreSQL using the dedicated read-only role.")
+
+
+async def _ensure_readonly_pool(app: web.Application) -> None:
+    if app["db_pool"] is not None and not app["db_pool"].closed:
+        return
+    async with app["db_lock"]:
+        if app["db_pool"] is None or app["db_pool"].closed:
+            await _open_readonly_pool(app)
+
+
+async def _load_dashboard_data(app: web.Application) -> dict:
+    await _ensure_readonly_pool(app)
+    pool = app["db_pool"]
+    if pool is None:
+        raise RuntimeError(app["db_error"] or "Read-only PostgreSQL connection unavailable.")
+
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            # Defence in depth: every dashboard transaction is explicitly read-only.
+            await cur.execute("SET TRANSACTION READ ONLY;")
+            await cur.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM public.sensors),
+                    (
+                        SELECT COUNT(DISTINCT sensor_id)
+                        FROM public.sensor_assignments
+                        WHERE assigned_at <= CURRENT_TIMESTAMP
+                          AND (removed_at IS NULL OR removed_at > CURRENT_TIMESTAMP)
+                    ),
+                    (
+                        SELECT COUNT(*)
+                        FROM public.measures
+                        WHERE time >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '24 hours'
+                    ),
+                    (SELECT MAX(time) FROM public.measures);
+                """
+            )
+            summary_row = await cur.fetchone()
+
+            await cur.execute(
+                """
+                SELECT
+                    s.id,
+                    s.ble_id,
+                    s.mac_address,
+                    l.name AS location_name,
+                    latest.time,
+                    latest.temperature,
+                    latest.humidity,
+                    latest.battery_raw
+                FROM public.sensors AS s
+                LEFT JOIN LATERAL (
+                    SELECT sa.location_id
+                    FROM public.sensor_assignments AS sa
+                    WHERE sa.sensor_id = s.id
+                      AND sa.assigned_at <= CURRENT_TIMESTAMP
+                      AND (sa.removed_at IS NULL OR sa.removed_at > CURRENT_TIMESTAMP)
+                    ORDER BY sa.assigned_at DESC
+                    LIMIT 1
+                ) AS current_assignment ON TRUE
+                LEFT JOIN public.locations AS l ON l.id = current_assignment.location_id
+                LEFT JOIN LATERAL (
+                    SELECT m.time, m.temperature, m.humidity, m.battery_raw
+                    FROM public.measures AS m
+                    WHERE m.sensor_id = s.id
+                    ORDER BY m.time DESC
+                    LIMIT 1
+                ) AS latest ON TRUE
+                ORDER BY l.name NULLS LAST, s.ble_id;
+                """
+            )
+            sensor_rows = await cur.fetchall()
+
+    now = datetime.now(timezone.utc)
+    sensors = []
+    for row in sensor_rows:
+        sensor_id, ble_id, mac_address, location_name, sample_time, temperature, humidity, battery_raw = row
+        sample_time_utc = sample_time
+        sample_time_local = _local_time(sample_time)
+        age_label, state = _relative_age(sample_time_utc.replace(tzinfo=timezone.utc) if sample_time_utc and sample_time_utc.tzinfo is None else sample_time_utc, now)
+        sensors.append(
+            {
+                "id": sensor_id,
+                "ble_id": ble_id,
+                "mac_address": mac_address,
+                "location_name": location_name or "Non assigné",
+                "temperature": f"{temperature:.1f}" if temperature is not None else "—",
+                "humidity": f"{humidity:.0f}" if humidity is not None else "—",
+                "battery_raw": battery_raw,
+                "sample_time": sample_time_local.strftime("%d/%m/%Y %H:%M:%S") if sample_time_local else "—",
+                "age_label": age_label,
+                "state": state,
+            }
+        )
+
+    total_sensors, assigned_sensors, measurements_24h, latest_measurement = summary_row
+    latest_local = _local_time(latest_measurement)
+    return {
+        "summary": {
+            "total_sensors": total_sensors,
+            "assigned_sensors": assigned_sensors,
+            "measurements_24h": measurements_24h,
+            "latest_measurement": latest_local.strftime("%d/%m/%Y %H:%M:%S") if latest_local else "Aucune",
+        },
+        "sensors": sensors,
+        "stale_after_minutes": UI_STALE_AFTER_MINUTES,
+    }
+
+
+async def dashboard(request: web.Request) -> web.Response:
+    template = request.app["templates"].get_template("dashboard.html")
+    try:
+        data = await _load_dashboard_data(request.app)
+        status = 200
+        error = None
+    except Exception:
+        logger.exception("[UI] Dashboard data query failed.")
+        data = {
+            "summary": None,
+            "sensors": [],
+            "stale_after_minutes": UI_STALE_AFTER_MINUTES,
+        }
+        error = request.app["db_error"] or "Impossible de charger les données du tableau de bord."
+        status = 503
+
+    html = await template.render_async(
+        username=UI_USERNAME,
+        csrf_token=request["session"]["csrf_token"],
+        config_timezone=LOCAL_TZ_NAME,
+        data=data,
+        error=error,
+    )
+    return web.Response(text=html, content_type="text/html", status=status)
+
+
+async def on_startup(app: web.Application) -> None:
+    await _ensure_readonly_pool(app)
+
+
+async def on_cleanup(app: web.Application) -> None:
+    pool = app.get("db_pool")
+    if pool is not None and not pool.closed:
+        await pool.close()
+        logger.info("[UI] Read-only PostgreSQL pool closed.")
+
+
+def create_app() -> web.Application:
+    """Build the authenticated, read-only Web dashboard."""
+    app = web.Application(
+        client_max_size=16 * 1024,
+        middlewares=[security_headers_middleware, authentication_middleware],
+    )
+    app["templates"] = _template_environment()
+    app["sessions"] = {}
+    app["login_csrf"] = {}
+    app["login_attempts"] = {}
+    app["db_pool"] = None
+    app["db_error"] = None
+    app["db_lock"] = asyncio.Lock()
+
+    app.router.add_get("/healthz", healthz, name="health")
+    app.router.add_get("/login", login_page, name="login")
+    app.router.add_post("/login", login_submit, name="login-submit")
+    app.router.add_get("/", dashboard, name="dashboard")
+    app.router.add_post("/logout", logout, name="logout")
+    app.router.add_static("/static/", STATIC_DIR, show_index=False)
+
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    return app
+
+
+async def _run_server(stop_event: asyncio.Event, port: int) -> None:
+    runner = web.AppRunner(create_app())
+    try:
+        await runner.setup()
+        site = web.TCPSite(runner, host=UI_HOST, port=port)
+        await site.start()
+        logger.info("[UI] Dashboard listening on http://%s:%s/", UI_HOST, port)
+        await stop_event.wait()
+    finally:
+        await runner.cleanup()
+        logger.info("[UI] Web interface stopped.")
+
+
+async def supervise_interface(stop_event: asyncio.Event, port: int = UI_PORT) -> None:
+    """Supervise the optional Web interface without taking down BLE collection."""
+    while not stop_event.is_set():
+        try:
+            await _run_server(stop_event, port)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[UI] Web interface failed; retrying in %s seconds.", RESTART_DELAY_SECONDS)
+
+        if stop_event.is_set():
+            break
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=RESTART_DELAY_SECONDS)
+        except asyncio.TimeoutError:
+            continue
