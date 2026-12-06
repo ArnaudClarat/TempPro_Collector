@@ -131,21 +131,13 @@ async def main():
                     exc_info=t.exception()
                 )
     try:
-        if UI_ENABLED:
-            ui_task = asyncio.create_task(
-                supervise_interface(stop_event, UI_PORT),
-                name="web-interface"
-            )
-            ui_task.add_done_callback(handle_task_result)
-        else:
-            logger.info("[UI] Web interface disabled (UI_ENABLED=false).")
-
-        if EXECUTION_MODE != "OFFLINE_SIMULATION":    
+        if EXECUTION_MODE != "OFFLINE_SIMULATION":
             database.registry = sensor_registry
-    
+
             await database.get_conn()
             await sensor_registry.load_mapping()
-    
+            await sensor_registry.schedule_pending_mapping_refreshes()
+
             measure_parser.buckets_manager = buckets_manager
             measure_parser.database_queue = database.db_queue
             watchdog.database_queue = database.db_queue
@@ -158,6 +150,15 @@ async def main():
     
             db_worker_task.add_done_callback(handle_task_result)
             decoder_task.add_done_callback(handle_task_result)
+
+        if UI_ENABLED:
+            ui_task = asyncio.create_task(
+                supervise_interface(stop_event, UI_PORT, sensor_registry=sensor_registry),
+                name="web-interface"
+            )
+            ui_task.add_done_callback(handle_task_result)
+        else:
+            logger.info("[UI] Web interface disabled (UI_ENABLED=false).")
 
         await scanner.start_scanning()
 
@@ -198,6 +199,8 @@ async def main():
             await database.db_queue.join()
             db_worker_task.cancel()
             await asyncio.gather(db_worker_task, return_exceptions=True)
+
+        await sensor_registry.cancel_scheduled_refreshes()
 
         if EXECUTION_MODE != "OFFLINE_SIMULATION":
             await database.close_db()

@@ -13,11 +13,15 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from psycopg.conninfo import make_conninfo
+
+from assignment_service import assign_sensor_location as persist_sensor_location
 from psycopg_pool import AsyncConnectionPool
 
 from config import (
     LOCAL_TZ_NAME,
     UI_ALLOWED_HOSTS,
+    UI_ASSIGN_DB_PASSWORD,
+    UI_ASSIGN_DB_USER,
     UI_DB_PASSWORD,
     UI_DB_USER,
     UI_HOST,
@@ -124,7 +128,7 @@ async def authentication_middleware(request: web.Request, handler):
         origin = request.headers.get("Origin")
         if origin == "null":
             # Opaque origins are accepted only on routes with their own CSRF token checks.
-            if request.path not in {"/login", "/logout"}:
+            if request.path not in {"/login", "/logout"} and not request.path.startswith("/assignments/"):
                 raise web.HTTPForbidden(text="Origin validation failed.")
         elif origin:
             parsed_origin = urlsplit(origin)
@@ -318,6 +322,50 @@ async def _ensure_readonly_pool(app: web.Application) -> None:
             await _open_readonly_pool(app)
 
 
+async def _open_assignment_pool(app: web.Application) -> None:
+    if not UI_ASSIGN_DB_USER or not UI_ASSIGN_DB_PASSWORD:
+        app["assignment_db_error"] = (
+            "Compte PostgreSQL de gestion non configuré "
+            "(UI_ASSIGN_DB_USER / UI_ASSIGN_DB_PASSWORD)."
+        )
+        logger.info("[UI] Assignment changes disabled; no dedicated write role configured.")
+        return
+
+    import os
+
+    conninfo = make_conninfo(
+        host=os.getenv("PG_HOST", "localhost"),
+        port=os.getenv("PG_PORT", "5432"),
+        dbname=os.getenv("PG_DB", "thermopro"),
+        user=UI_ASSIGN_DB_USER,
+        password=UI_ASSIGN_DB_PASSWORD,
+    )
+    pool = AsyncConnectionPool(conninfo=conninfo, min_size=1, max_size=1, open=False, timeout=5)
+    try:
+        await pool.open()
+        await pool.wait(timeout=5)
+    except Exception:
+        logger.exception("[UI] Assignment PostgreSQL connection failed.")
+        await pool.close()
+        app["assignment_db_error"] = (
+            "Connexion du compte de gestion indisponible. "
+            "Vérifie son rôle et consulte les logs."
+        )
+        return
+
+    app["assignment_db_pool"] = pool
+    app["assignment_db_error"] = None
+    logger.info("[UI] Connected to PostgreSQL using the restricted assignment role.")
+
+
+async def _ensure_assignment_pool(app: web.Application) -> None:
+    if app["assignment_db_pool"] is not None and not app["assignment_db_pool"].closed:
+        return
+    async with app["assignment_db_lock"]:
+        if app["assignment_db_pool"] is None or app["assignment_db_pool"].closed:
+            await _open_assignment_pool(app)
+
+
 async def _load_dashboard_data(app: web.Application) -> dict:
     await _ensure_readonly_pool(app)
     pool = app["db_pool"]
@@ -418,6 +466,217 @@ async def _load_dashboard_data(app: web.Application) -> dict:
     }
 
 
+async def _load_assignments_data(app: web.Application) -> dict:
+    await _ensure_readonly_pool(app)
+    pool = app["db_pool"]
+    if pool is None:
+        raise RuntimeError(app["db_error"] or "Read-only PostgreSQL connection unavailable.")
+
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SET TRANSACTION READ ONLY;")
+            await cur.execute(
+                """
+                SELECT
+                    s.id,
+                    s.ble_id,
+                    s.mac_address,
+                    current_assignment.location_id,
+                    current_assignment.location_name,
+                    current_assignment.assigned_at,
+                    latest.time AS latest_measurement
+                FROM public.sensors AS s
+                LEFT JOIN LATERAL (
+                    SELECT sa.location_id, l.name AS location_name, sa.assigned_at
+                    FROM public.sensor_assignments AS sa
+                    JOIN public.locations AS l ON l.id = sa.location_id
+                    WHERE sa.sensor_id = s.id
+                      AND sa.assigned_at <= CURRENT_TIMESTAMP
+                      AND (sa.removed_at IS NULL OR sa.removed_at > CURRENT_TIMESTAMP)
+                    ORDER BY sa.assigned_at DESC
+                    LIMIT 1
+                ) AS current_assignment ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT m.time
+                    FROM public.measures AS m
+                    WHERE m.sensor_id = s.id
+                    ORDER BY m.time DESC
+                    LIMIT 1
+                ) AS latest ON TRUE
+                ORDER BY current_assignment.location_name NULLS LAST, s.ble_id;
+                """
+            )
+            sensor_rows = await cur.fetchall()
+
+            await cur.execute("SELECT id, name FROM public.locations ORDER BY lower(name), name;")
+            location_rows = await cur.fetchall()
+
+            await cur.execute(
+                """
+                SELECT sensor_id, location_name, assigned_at, removed_at
+                FROM (
+                    SELECT
+                        sa.sensor_id,
+                        l.name AS location_name,
+                        sa.assigned_at,
+                        sa.removed_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY sa.sensor_id
+                            ORDER BY sa.assigned_at DESC
+                        ) AS position
+                    FROM public.sensor_assignments AS sa
+                    JOIN public.locations AS l ON l.id = sa.location_id
+                ) AS history
+                WHERE position <= 5
+                ORDER BY sensor_id, assigned_at DESC;
+                """
+            )
+            history_rows = await cur.fetchall()
+
+    histories: dict[int, list[dict]] = {}
+    for sensor_id, location_name, assigned_at, removed_at in history_rows:
+        local_start = _local_time(assigned_at)
+        local_end = _local_time(removed_at)
+        is_current = (
+            assigned_at <= datetime.now(timezone.utc)
+            and (removed_at is None or removed_at > datetime.now(timezone.utc))
+        )
+        end_label = (
+            "Planifiée" if assigned_at > datetime.now(timezone.utc)
+            else local_end.strftime("%d/%m/%Y %H:%M:%S") if local_end
+            else "En cours"
+        )
+        histories.setdefault(sensor_id, []).append(
+            {
+                "location_name": location_name,
+                "assigned_at": local_start.strftime("%d/%m/%Y %H:%M:%S") if local_start else "—",
+                "removed_at": end_label,
+                "is_current": is_current,
+            }
+        )
+
+    sensors = []
+    for row in sensor_rows:
+        sensor_id, ble_id, mac_address, location_id, location_name, assigned_at, latest = row
+        latest_local = _local_time(latest)
+        assigned_local = _local_time(assigned_at)
+        sensors.append(
+            {
+                "id": sensor_id,
+                "ble_id": ble_id,
+                "mac_address": mac_address,
+                "location_id": location_id,
+                "location_name": location_name or "Non assigné",
+                "assigned_at": assigned_local.strftime("%d/%m/%Y %H:%M:%S") if assigned_local else "—",
+                "latest_measurement": latest_local.strftime("%d/%m/%Y %H:%M") if latest_local else "Aucune mesure",
+                "history": histories.get(sensor_id, []),
+            }
+        )
+
+    return {
+        "sensors": sensors,
+        "locations": [{"id": row[0], "name": row[1]} for row in location_rows],
+    }
+
+
+async def assignments_page(request: web.Request) -> web.Response:
+    template = request.app["templates"].get_template("assignments.html")
+    try:
+        data = await _load_assignments_data(request.app)
+        status = 200
+        error = None
+    except Exception:
+        logger.exception("[UI] Assignment page data query failed.")
+        data = {"sensors": [], "locations": []}
+        error = request.app["db_error"] or "Impossible de charger les affectations."
+        status = 503
+
+    messages = {
+        "updated": ("success", "Affectation enregistrée. Elle s'applique à partir de la prochaine minute de mesure."),
+        "empty": ("error", "Indique le nom d'un emplacement."),
+        "invalid": ("error", "Le nom doit contenir au maximum 80 caractères et aucun caractère de contrôle."),
+        "not-configured": ("warning", request.app["assignment_db_error"] or "Le compte PostgreSQL de gestion n'est pas configuré."),
+        "occupied": ("error", "Cet emplacement est déjà occupé à cet instant, ou une affectation se chevauche."),
+        "unknown-sensor": ("error", "Ce capteur n'existe plus dans la base de données."),
+        "database": ("error", "Impossible d'enregistrer l'affectation. Consulte les logs du collecteur."),
+    }
+    notice = messages.get(request.query.get("status") or request.query.get("error"))
+    html = await template.render_async(
+        username=UI_USERNAME,
+        csrf_token=request["session"]["csrf_token"],
+        config_timezone=LOCAL_TZ_NAME,
+        data=data,
+        error=error,
+        notice=notice,
+        assignment_enabled=request.app["assignment_db_pool"] is not None,
+        request_assignment_error=request.app["assignment_db_error"],
+    )
+    return web.Response(text=html, content_type="text/html", status=status)
+
+
+async def save_assignment(request: web.Request) -> web.StreamResponse:
+    try:
+        form = await request.post()
+    except (ValueError, web.HTTPRequestEntityTooLarge):
+        raise web.HTTPBadRequest(text="Invalid assignment request.")
+
+    supplied_token = str(form.get("csrf_token", ""))
+    expected_token = request["session"]["csrf_token"]
+    if not secrets.compare_digest(supplied_token, expected_token):
+        raise web.HTTPForbidden(text="CSRF validation failed.")
+
+    try:
+        sensor_id = int(request.match_info["sensor_id"])
+    except (KeyError, ValueError):
+        raise web.HTTPBadRequest(text="Invalid sensor ID.")
+    if sensor_id <= 0:
+        raise web.HTTPBadRequest(text="Invalid sensor ID.")
+
+    location_name = str(form.get("location_name", "")).strip()
+    if not location_name:
+        raise web.HTTPFound(location="/assignments?error=empty")
+    if len(location_name) > 80 or any(ord(char) < 32 or ord(char) == 127 for char in location_name):
+        raise web.HTTPFound(location="/assignments?error=invalid")
+
+    await _ensure_assignment_pool(request.app)
+    pool = request.app["assignment_db_pool"]
+    if pool is None:
+        raise web.HTTPFound(location="/assignments?error=not-configured")
+
+    now = datetime.now(timezone.utc)
+    effective_at = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    try:
+        await persist_sensor_location(
+            pool,
+            sensor_id,
+            location_name,
+            effective_at,
+            changed_by=UI_USERNAME,
+        )
+        registry = request.app.get("sensor_registry")
+        if registry is not None:
+            registry.schedule_mapping_refresh(effective_at)
+        logger.info(
+            "[UI] User %s assigned sensor %s to %r from %s.",
+            UI_USERNAME,
+            sensor_id,
+            location_name,
+            effective_at.isoformat(),
+        )
+        raise web.HTTPFound(location="/assignments?status=updated")
+    except web.HTTPException:
+        raise
+    except ValueError:
+        raise web.HTTPFound(location="/assignments?error=unknown-sensor")
+    except Exception as exc:
+        sqlstate = getattr(exc, "sqlstate", None)
+        if sqlstate == "23P01":
+            logger.warning("[UI] Assignment rejected by exclusion constraint: %s", exc)
+            raise web.HTTPFound(location="/assignments?error=occupied")
+        logger.exception("[UI] Failed to save sensor assignment.")
+        raise web.HTTPFound(location="/assignments?error=database")
+
+
 async def dashboard(request: web.Request) -> web.Response:
     template = request.app["templates"].get_template("dashboard.html")
     try:
@@ -446,17 +705,19 @@ async def dashboard(request: web.Request) -> web.Response:
 
 async def on_startup(app: web.Application) -> None:
     await _ensure_readonly_pool(app)
+    await _ensure_assignment_pool(app)
 
 
 async def on_cleanup(app: web.Application) -> None:
-    pool = app.get("db_pool")
-    if pool is not None and not pool.closed:
-        await pool.close()
-        logger.info("[UI] Read-only PostgreSQL pool closed.")
+    for pool_key, label in (("assignment_db_pool", "assignment"), ("db_pool", "read-only")):
+        pool = app.get(pool_key)
+        if pool is not None and not pool.closed:
+            await pool.close()
+            logger.info("[UI] PostgreSQL %s pool closed.", label)
 
 
-def create_app() -> web.Application:
-    """Build the authenticated, read-only Web dashboard."""
+def create_app(sensor_registry=None) -> web.Application:
+    """Build the authenticated Web interface for monitoring and assignments."""
     app = web.Application(
         client_max_size=16 * 1024,
         middlewares=[security_headers_middleware, authentication_middleware],
@@ -468,11 +729,17 @@ def create_app() -> web.Application:
     app["db_pool"] = None
     app["db_error"] = None
     app["db_lock"] = asyncio.Lock()
+    app["assignment_db_pool"] = None
+    app["assignment_db_error"] = None
+    app["assignment_db_lock"] = asyncio.Lock()
+    app["sensor_registry"] = sensor_registry
 
     app.router.add_get("/healthz", healthz, name="health")
     app.router.add_get("/login", login_page, name="login")
     app.router.add_post("/login", login_submit, name="login-submit")
     app.router.add_get("/", dashboard, name="dashboard")
+    app.router.add_get("/assignments", assignments_page, name="assignments")
+    app.router.add_post(r"/assignments/{sensor_id:\d+}", save_assignment, name="save-assignment")
     app.router.add_post("/logout", logout, name="logout")
     app.router.add_static("/static/", STATIC_DIR, show_index=False)
 
@@ -481,8 +748,8 @@ def create_app() -> web.Application:
     return app
 
 
-async def _run_server(stop_event: asyncio.Event, port: int) -> None:
-    runner = web.AppRunner(create_app())
+async def _run_server(stop_event: asyncio.Event, port: int, sensor_registry=None) -> None:
+    runner = web.AppRunner(create_app(sensor_registry=sensor_registry))
     try:
         await runner.setup()
         site = web.TCPSite(runner, host=UI_HOST, port=port)
@@ -494,11 +761,13 @@ async def _run_server(stop_event: asyncio.Event, port: int) -> None:
         logger.info("[UI] Web interface stopped.")
 
 
-async def supervise_interface(stop_event: asyncio.Event, port: int = UI_PORT) -> None:
+async def supervise_interface(
+    stop_event: asyncio.Event, port: int = UI_PORT, sensor_registry=None
+) -> None:
     """Supervise the optional Web interface without taking down BLE collection."""
     while not stop_event.is_set():
         try:
-            await _run_server(stop_event, port)
+            await _run_server(stop_event, port, sensor_registry=sensor_registry)
         except asyncio.CancelledError:
             raise
         except Exception:

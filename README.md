@@ -134,13 +134,31 @@ These scripts can be applied manually when needed. They are not included in the 
 
 The optional Web dashboard is enabled with `UI_ENABLED=true`. Bind `UI_HOST` to the NAS Tailscale address (for example `100.89.205.95`) so it is not exposed on the LAN, and set `UI_PORT` to the chosen port. `UI_ALLOWED_HOSTS` must include the hostnames/IPs used in the browser.
 
-The dashboard requires two separate credentials: an Argon2 password hash for the Web login (`UI_PASSWORD_HASH`) and a dedicated PostgreSQL read-only role (`UI_DB_USER` / `UI_DB_PASSWORD`). Do not reuse the collector's `PG_USER` credentials. Provision the database role with `SQL/create_ui_role.sql`, then set its password interactively in `psql` with `\password tempro_ui`. Generate the Web password hash from inside the container with:
+The dashboard uses an Argon2 password hash for the Web login (`UI_PASSWORD_HASH`) and a dedicated PostgreSQL read-only role (`UI_DB_USER` / `UI_DB_PASSWORD`). Do not reuse the collector's `PG_USER` credentials. Provision the read-only role with `SQL/create_ui_role.sql`. The role can only read sensor, location, assignment and measurement data.
+
+Sensor-location changes use a second PostgreSQL account (`UI_ASSIGN_DB_USER` / `UI_ASSIGN_DB_PASSWORD`). Provision it with `SQL/create_ui_assignment_role.sql`. This account can read sensors and locations, insert locations, insert assignment periods, update only `location_id` / `removed_at` on assignment periods, and append audit records; it cannot modify sensors or measurements and cannot delete records. Set its password interactively inside the database container with `\password tempro_ui_assign`.
+
+The SQL scripts can be run without installing `psql` on the NAS host. For example, create the assignment role and audit table with:
 
 ```bash
-docker exec -it temppro-collector python -c "from argon2 import PasswordHasher; print(PasswordHasher().hash(input('Dashboard password: ')))"
+docker exec -i timescaledb sh -lc 'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d thermopro' < SQL/create_ui_assignment_role.sql
 ```
 
-Store the printed hash in `.env` as a single-quoted `UI_PASSWORD_HASH='...'` value. The dashboard exposes read-only sensor and measurement information; no sensor or assignment write routes are provided.
+Then set the password interactively:
+
+```bash
+docker exec -it timescaledb sh -lc 'psql -U "${POSTGRES_USER:-postgres}" -d thermopro'
+```
+
+Inside `psql`, run `\password tempro_ui_assign` and then `\q`. Add `UI_ASSIGN_DB_USER=tempro_ui_assign` and the chosen password as `UI_ASSIGN_DB_PASSWORD` to `.env`.
+
+Generate the Web password hash from inside the collector container with:
+
+```bash
+docker exec -it temppro-collector python -c "from getpass import getpass; from argon2 import PasswordHasher; print(PasswordHasher().hash(getpass('Dashboard password: ')))"
+```
+
+Store the printed hash in `.env` as a single-quoted `UI_PASSWORD_HASH='...'` value. Assignment changes are effective from the next UTC minute boundary, matching the start-of-minute convention used by measurement buckets. The collector refreshes its in-memory sensor mapping at that boundary, including pending refreshes restored after a restart. Existing measurement rows are not rewritten.
 
 ## Data Format
 

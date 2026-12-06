@@ -6,6 +6,7 @@ from datetime import timezone, datetime
 
 from config import EXECUTION_MODE, DB_CHUNK_SIZE, DB_INSERT_INTERVAL_SECONDS
 from models import Measure, Sensor, Location
+from assignment_service import assign_sensor_location as persist_sensor_location
 
 class Database:
     def __init__(self):
@@ -185,126 +186,26 @@ class Database:
 
     async def assign_sensor_location(
         self, sensor_id: int, location: Location, effective_at: datetime
-    ) -> Location | None:
-        """
-        Assigns a sensor to a location from a given timestamp,
-        preserving its previous and subsequent assignment history.
-        """
-        if effective_at.tzinfo is None or effective_at.utcoffset() is None:
-            raise ValueError("effective_at must be timezone-aware.")
-
+    ) -> Location:
+        """Assign a sensor while preserving the complete temporal history."""
         if EXECUTION_MODE in ("OFFLINE_SIMULATION", "MOCK_INSERT"):
             if location.db_id is None:
                 await self.insert_location(location)
             logging.info(
-                f"[DB MOCK] Assigned sensor {sensor_id} to {location.name} "
-                f"from {effective_at}."
+                "[DB MOCK] Assigned sensor %s to %s from %s.",
+                sensor_id,
+                location.name,
+                effective_at,
             )
             return location
 
-        try:
-            async with self.pool.connection() as conn:
-                async with conn.transaction():
-                    async with conn.cursor() as cur:
-
-                        await cur.execute(
-                            "SELECT id FROM sensors WHERE id = %s FOR UPDATE;",
-                            (sensor_id,)
-                        )
-                        if await cur.fetchone() is None:
-                            raise ValueError(f"Unknown sensor ID: {sensor_id}")
-
-                        if location.db_id is None:
-                            await self.insert_location(location, cur)
-
-                        await cur.execute(
-                            """
-                            SELECT id
-                            FROM sensor_assignments
-                            WHERE sensor_id = %s
-                              AND assigned_at <= %s
-                              AND (removed_at IS NULL OR removed_at > %s)
-                            FOR UPDATE;
-                            """,
-                            (sensor_id, effective_at, effective_at)
-                        )
-                        assignments = await cur.fetchall()
-
-                        if len(assignments) > 1:
-                            raise RuntimeError(
-                                f"Overlapping assignments detected for sensor {sensor_id}."
-                            )
-
-                        await cur.execute(
-                            """
-                            SELECT assigned_at
-                            FROM sensor_assignments
-                            WHERE sensor_id = %s
-                              AND assigned_at > %s
-                            ORDER BY assigned_at
-                            LIMIT 1
-                            FOR UPDATE;
-                            """,
-                            (sensor_id, effective_at)
-                        )
-                        next_assignment = await cur.fetchone()
-
-                        if assignments:
-                            await cur.execute(
-                                """
-                                UPDATE sensor_assignments
-                                SET removed_at = %s
-                                WHERE id = %s;
-                                """,
-                                (effective_at, assignments[0][0])
-                            )
-
-                        await cur.execute(
-                            """
-                            INSERT INTO sensor_assignments
-                                (sensor_id, location_id, assigned_at, removed_at)
-                            VALUES (%s, %s, %s, %s);
-                            """,
-                            (
-                                sensor_id,
-                                location.db_id,
-                                effective_at,
-                                next_assignment[0] if next_assignment else None
-                            )
-                        )
-
-                        await cur.execute(
-                            """
-                            SELECT l.id, l.name
-                            FROM sensor_assignments sa
-                            JOIN locations l ON l.id = sa.location_id
-                            WHERE sa.sensor_id = %s
-                              AND sa.assigned_at <= NOW()
-                              AND (sa.removed_at IS NULL OR sa.removed_at > NOW());
-                            """,
-                            (sensor_id,)
-                        )
-                        rows = await cur.fetchall()
-
-                        if len(rows) > 1:
-                            raise RuntimeError(
-                                f"Overlapping active assignments for sensor {sensor_id}."
-                            )
-
-                        current_location = (
-                            Location(db_id=rows[0][0], name=rows[0][1])
-                            if rows else None
-                        )
-
-            logging.info(
-                f"[DATABASE] Sensor {sensor_id} assigned to {location.name} "
-                f"from {effective_at}."
-            )
-            return current_location
-
-        except Exception as e:
-            logging.error(f"[DATABASE] Failed to assign sensor {sensor_id}: {e}")
-            raise
+        return await persist_sensor_location(
+            self.pool,
+            sensor_id,
+            location.name,
+            effective_at,
+            changed_by=None,
+        )
 
     async def get_last_timestamps_per_sensor(self) -> List[Sensor]:
         """
@@ -432,7 +333,7 @@ class Database:
             """
             INSERT INTO locations (name)
             VALUES (%s)
-            ON CONFLICT (name) DO NOTHING
+            ON CONFLICT (lower(name)) DO NOTHING
             RETURNING id;
             """,
             (location.name,)
@@ -441,7 +342,7 @@ class Database:
 
         if row is None:
             await cur.execute(
-                "SELECT id FROM locations WHERE name = %s;",
+                "SELECT id FROM locations WHERE lower(name) = lower(%s);",
                 (location.name,)
             )
             row = await cur.fetchone()

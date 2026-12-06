@@ -9,6 +9,7 @@ class SensorRegistry:
         self.db = database_batcher
         self._lock_mapping = asyncio.Lock()
         self._mapping_cache: List[Sensor] = []
+        self._scheduled_refresh_tasks: set[asyncio.Task] = set()
 
     @staticmethod
     def _read_as_json(data: any) -> str:
@@ -108,21 +109,116 @@ class SensorRegistry:
 
             return sensor
 
-    async def assign_sensor_location(self, sensor_id: int, location: Location, effective_at: datetime) -> None:
-        await self.load_mapping()
+    def schedule_mapping_refresh(self, effective_at: datetime) -> None:
+        """Refresh active assignments when a scheduled change becomes effective."""
+        task = asyncio.create_task(self._refresh_mapping_at(effective_at))
+        self._scheduled_refresh_tasks.add(task)
+        task.add_done_callback(self._scheduled_refresh_tasks.discard)
 
-        current_location = await self.db.assign_sensor_location(
-            sensor_id, location, effective_at
-        )
+    async def _refresh_mapping_at(self, effective_at: datetime) -> None:
+        delay = max(0.0, (effective_at - datetime.now(effective_at.tzinfo)).total_seconds())
+        if delay:
+            # Wake slightly after the boundary so PostgreSQL CURRENT_TIMESTAMP
+            # cannot still see the previous minute if the task resumes early.
+            await asyncio.sleep(delay + 0.25)
+
+        while True:
+            try:
+                await self.refresh_mapping()
+                logging.info("[MAPPING] Scheduled assignment refresh completed at %s.", effective_at)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.exception(
+                    "[MAPPING] Scheduled assignment refresh failed; retrying in 5 seconds."
+                )
+                await asyncio.sleep(5)
+
+    async def cancel_scheduled_refreshes(self) -> None:
+        """Cancel pending assignment-boundary refresh tasks during shutdown."""
+        tasks = list(self._scheduled_refresh_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._scheduled_refresh_tasks.clear()
+
+    async def schedule_pending_mapping_refreshes(self) -> None:
+        """Restore pending refresh timers after a collector restart."""
+        if self.db.pool is None:
+            await self.db.get_conn()
+        if self.db.pool is None:
+            return
+
+        async with self.db.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT DISTINCT assigned_at
+                    FROM public.sensor_assignments
+                    WHERE assigned_at > CURRENT_TIMESTAMP
+                    ORDER BY assigned_at;
+                    """
+                )
+                rows = await cur.fetchall()
+
+        for (effective_at,) in rows:
+            self.schedule_mapping_refresh(effective_at)
+
+    async def refresh_mapping(self) -> List[Sensor]:
+        """Force a reload of active database assignments while preserving runtime state."""
+        if self.db.pool is None:
+            await self.db.get_conn()
+        if self.db.pool is None:
+            logging.warning("[MAPPING] Database pool unavailable; mapping refresh skipped.")
+            return await self.get_sensors()
 
         async with self._lock_mapping:
-            sensor = next(
-                (s for s in self._mapping_cache if s.db_id == sensor_id),
-                None
-            )
+            async with self.db.pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        SELECT
+                            s.ble_id,
+                            s.id AS db_id,
+                            s.mac_address,
+                            l.id AS location_id,
+                            l.name AS location_name
+                        FROM public.sensors AS s
+                        LEFT JOIN public.sensor_assignments AS sa
+                            ON sa.sensor_id = s.id
+                           AND sa.assigned_at <= CURRENT_TIMESTAMP
+                           AND (sa.removed_at IS NULL OR sa.removed_at > CURRENT_TIMESTAMP)
+                        LEFT JOIN public.locations AS l ON l.id = sa.location_id
+                        ORDER BY s.id;
+                        """
+                    )
+                    rows = await cur.fetchall()
 
-            if sensor is not None:
-                sensor.location = current_location
+            existing = {sensor.db_id: sensor for sensor in self._mapping_cache}
+            refreshed: List[Sensor] = []
+            for ble_id, db_id, mac_address, location_id, location_name in rows:
+                sensor = existing.get(db_id)
+                if sensor is None:
+                    sensor = Sensor(ble_id=ble_id, db_id=db_id)
+                sensor.ble_id = ble_id
+                sensor.db_id = db_id
+                sensor.mac_address = mac_address
+                sensor.location = (
+                    Location(db_id=location_id, name=location_name)
+                    if location_id is not None else None
+                )
+                refreshed.append(sensor)
+
+            self._mapping_cache = refreshed
+            logging.info("[MAPPING] Forced refresh completed for %s sensor(s).", len(refreshed))
+            return self._mapping_cache.copy()
+
+    async def assign_sensor_location(self, sensor_id: int, location: Location, effective_at: datetime) -> None:
+        await self.load_mapping()
+        await self.db.assign_sensor_location(sensor_id, location, effective_at)
+        self.schedule_mapping_refresh(effective_at)
 
     async def evict_sensor(self, sensor: Sensor) -> None:
         async with self._lock_mapping:

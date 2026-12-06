@@ -44,6 +44,12 @@ UI_STALE_AFTER_MINUTES = int(os.getenv("UI_STALE_AFTER_MINUTES", "5"))
 UI_DB_USER = os.getenv("UI_DB_USER", "").strip()
 UI_DB_PASSWORD = os.getenv("UI_DB_PASSWORD", "")
 
+# Separate, narrowly scoped account for sensor-location assignment changes.
+UI_ASSIGN_DB_USER = os.getenv("UI_ASSIGN_DB_USER", "").strip()
+UI_ASSIGN_DB_PASSWORD = os.getenv("UI_ASSIGN_DB_PASSWORD", "")
+if UI_ASSIGN_DB_USER and UI_ASSIGN_DB_USER == UI_DB_USER:
+    raise ValueError("UI_ASSIGN_DB_USER must be different from the read-only UI_DB_USER.")
+
 if not UI_HOST or UI_HOST in {"0.0.0.0", "::", "[::]"}:
     raise ValueError("UI_HOST must be a specific interface address, not a wildcard.")
 if not 1 <= UI_PORT <= 65535:

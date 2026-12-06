@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Affectations · TempPro</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="TempPro accueil">
+        <span class="brand-mark">TP</span>
+        <span><strong>TempPro</strong><small>COLLECTOR</small></span>
+      </a>
+      <nav class="topnav" aria-label="Navigation principale">
+        <a href="/">Tableau de bord</a>
+        <a href="/assignments" aria-current="page">Affectations</a>
+      </nav>
+      <div class="topbar-actions">
+        <span class="user-label">{{ username }}</span>
+        <form method="post" action="/logout">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="button-quiet" type="submit">Déconnexion</button>
+        </form>
+      </div>
+    </header>
+
+    <main class="page-content">
+      <section class="page-heading">
+        <div>
+          <p class="eyebrow">CONFIGURATION DES CAPTEURS</p>
+          <h1>Affectations</h1>
+          <p class="muted">Associe chaque capteur à son emplacement physique.</p>
+        </div>
+        <div class="refresh-indicator">{{ data.sensors|length }} capteur(s)</div>
+      </section>
+
+      {% if error %}
+        <div class="notice notice-error" role="alert">
+          <strong>Données indisponibles</strong>
+          <span>{{ error }}</span>
+        </div>
+      {% endif %}
+
+      {% if notice %}
+        <div class="notice {% if notice[0] == 'success' %}notice-success{% elif notice[0] == 'warning' %}notice-warning{% else %}notice-error{% endif %}" role="status">
+          {{ notice[1] }}
+        </div>
+      {% endif %}
+
+      {% if not assignment_enabled %}
+        <div class="notice notice-warning" role="status">
+          <strong>Modifications désactivées</strong>
+          <span>{{ request_assignment_error|default("Le compte PostgreSQL dédié aux affectations n'est pas configuré.") }}</span>
+        </div>
+      {% endif %}
+
+      <section class="assignment-list">
+        <datalist id="known-locations">
+          {% for location in data.locations %}
+            <option value="{{ location.name }}"></option>
+          {% endfor %}
+        </datalist>
+
+        {% for sensor in data.sensors %}
+          <article class="assignment-card">
+            <div class="assignment-card-head">
+              <div>
+                <p class="eyebrow">CAPTEUR {{ loop.index }}</p>
+                <h2>{{ sensor.ble_id }}</h2>
+                {% if sensor.mac_address %}<p class="muted assignment-mac">{{ sensor.mac_address }}</p>{% endif %}
+              </div>
+              <div class="assignment-current">
+                <span class="metric-label">Emplacement actuel</span>
+                <strong>{{ sensor.location_name }}</strong>
+                <small class="cell-subtext">Dernière mesure : {{ sensor.latest_measurement }}</small>
+              </div>
+            </div>
+
+            <form method="post" action="/assignments/{{ sensor.id }}" class="assignment-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <div class="assignment-input">
+                <label for="location-{{ sensor.id }}">Nouvel emplacement</label>
+                <input
+                  id="location-{{ sensor.id }}"
+                  name="location_name"
+                  type="text"
+                  value="{{ sensor.location_name if sensor.location_id else '' }}"
+                  list="known-locations"
+                  maxlength="80"
+                  autocomplete="off"
+                  placeholder="Ex. Salon, Cave, Garage…"
+                  required
+                  {% if not assignment_enabled %}disabled{% endif %}
+                >
+              </div>
+              <button class="button-primary" type="submit" {% if not assignment_enabled %}disabled{% endif %}>Enregistrer</button>
+            </form>
+
+            {% if sensor.history %}
+              <details class="assignment-history">
+                <summary>Historique des affectations ({{ sensor.history|length }})</summary>
+                <ul>
+                  {% for entry in sensor.history %}
+                    <li>
+                      <span><strong>{{ entry.location_name }}</strong>{% if entry.is_current %}<em>Actuel</em>{% endif %}</span>
+                      <small>{{ entry.assigned_at }} → {{ entry.removed_at }}</small>
+                    </li>
+                  {% endfor %}
+                </ul>
+              </details>
+            {% else %}
+              <p class="assignment-no-history">Aucune affectation enregistrée.</p>
+            {% endif %}
+          </article>
+        {% else %}
+          <div class="table-card empty-state">
+            <span class="empty-icon">∿</span>
+            <strong>Aucun capteur enregistré</strong>
+            <p class="muted">Les capteurs apparaîtront ici après leur enregistrement par le collecteur.</p>
+          </div>
+        {% endfor %}
+      </section>
+
+      <p class="assignment-help">Le changement est programmé à la prochaine frontière de minute. Les mesures déjà enregistrées ne sont pas réécrites. Un nom d'emplacement déjà existant est réutilisé sans créer de doublon, sans tenir compte de la casse.</p>
+      <footer class="page-footer">TempPro Collector <span>·</span> Gestion des affectations</footer>
+    </main>
+  </div>
+</body>
+</html>
