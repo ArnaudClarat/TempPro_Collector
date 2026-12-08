@@ -72,6 +72,47 @@ def _local_time(value: datetime | None) -> datetime | None:
     return value.astimezone(zone)
 
 
+def _parse_local_datetime(value: str) -> datetime:
+    """Parse an HTML datetime-local value in the configured local timezone.
+
+    Non-existent wall times (spring DST transition) and ambiguous wall times
+    (autumn DST transition) are rejected instead of silently shifting the
+    effective assignment instant.
+    """
+    value = (value or "").strip()
+    if not value:
+        raise ValueError("missing-date")
+
+    try:
+        local_naive = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("invalid-date") from exc
+
+    if local_naive.tzinfo is not None:
+        raise ValueError("invalid-date")
+
+    try:
+        zone = ZoneInfo(LOCAL_TZ_NAME)
+    except ZoneInfoNotFoundError:
+        logger.warning("Unknown timezone %r; interpreting assignment dates as UTC.", LOCAL_TZ_NAME)
+        zone = timezone.utc
+
+    valid_candidates = []
+    for fold in (0, 1):
+        candidate = local_naive.replace(tzinfo=zone, fold=fold)
+        round_trip = candidate.astimezone(timezone.utc).astimezone(zone)
+        if round_trip.replace(tzinfo=None) == local_naive:
+            if not any(existing.utcoffset() == candidate.utcoffset() for existing in valid_candidates):
+                valid_candidates.append(candidate)
+
+    if not valid_candidates:
+        raise ValueError("nonexistent-date")
+    if len(valid_candidates) > 1:
+        raise ValueError("ambiguous-date")
+
+    return valid_candidates[0]
+
+
 def _relative_age(value: datetime | None, now: datetime) -> tuple[str, str]:
     if value is None:
         return "Aucune mesure", "unknown"
@@ -592,9 +633,13 @@ async def assignments_page(request: web.Request) -> web.Response:
         status = 503
 
     messages = {
-        "updated": ("success", "Affectation enregistrée. Elle s'applique à partir de la prochaine minute de mesure."),
+        "updated": ("success", "Affectation enregistrée à la date et à l'heure choisies."),
         "empty": ("error", "Indique le nom d'un emplacement."),
         "invalid": ("error", "Le nom doit contenir au maximum 80 caractères et aucun caractère de contrôle."),
+        "missing-date": ("error", "Indique une date et une heure d'effet."),
+        "invalid-date": ("error", "La date ou l'heure indiquée est invalide."),
+        "nonexistent-date": ("error", "Cette heure locale n'existe pas à cause du passage à l'heure d'été."),
+        "ambiguous-date": ("error", "Cette heure locale existe deux fois à cause du passage à l'heure d'hiver. Choisis une autre heure."),
         "not-configured": ("warning", request.app["assignment_db_error"] or "Le compte PostgreSQL de gestion n'est pas configuré."),
         "occupied": ("error", "Cet emplacement est déjà occupé à cet instant, ou une affectation se chevauche."),
         "unknown-sensor": ("error", "Ce capteur n'existe plus dans la base de données."),
@@ -610,6 +655,12 @@ async def assignments_page(request: web.Request) -> web.Response:
         notice=notice,
         assignment_enabled=request.app["assignment_db_pool"] is not None,
         request_assignment_error=request.app["assignment_db_error"],
+        default_effective_at=(
+            _local_time(
+                datetime.now(timezone.utc).replace(second=0, microsecond=0)
+                + timedelta(minutes=1)
+            ).strftime("%Y-%m-%dT%H:%M")
+        ),
     )
     return web.Response(text=html, content_type="text/html", status=status)
 
@@ -638,13 +689,19 @@ async def save_assignment(request: web.Request) -> web.StreamResponse:
     if len(location_name) > 80 or any(ord(char) < 32 or ord(char) == 127 for char in location_name):
         raise web.HTTPFound(location="/assignments?error=invalid")
 
+    try:
+        effective_at = _parse_local_datetime(str(form.get("effective_at", "")))
+    except ValueError as exc:
+        error_code = str(exc)
+        if error_code not in {"missing-date", "invalid-date", "nonexistent-date", "ambiguous-date"}:
+            error_code = "invalid-date"
+        raise web.HTTPFound(location=f"/assignments?error={error_code}")
+
     await _ensure_assignment_pool(request.app)
     pool = request.app["assignment_db_pool"]
     if pool is None:
         raise web.HTTPFound(location="/assignments?error=not-configured")
 
-    now = datetime.now(timezone.utc)
-    effective_at = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
     try:
         await persist_sensor_location(
             pool,

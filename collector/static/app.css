@@ -144,3 +144,9 @@ code { border-radius: 4px; background: rgba(0,0,0,.06); padding: 2px 4px; }
   .assignment-history li { flex-direction: column; gap: 3px; }
   .assignment-history li small { text-align: left; }
 }
+
+.assignment-effective { flex: 0 1 270px; }
+.assignment-effective input { font-variant-numeric: tabular-nums; }
+@media (max-width: 720px) {
+  .assignment-effective { flex: 1; }
+}

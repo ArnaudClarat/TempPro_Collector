@@ -96,6 +96,18 @@
                   {% if not assignment_enabled %}disabled{% endif %}
                 >
               </div>
+              <div class="assignment-input assignment-effective">
+                <label for="effective-at-{{ sensor.id }}">Date et heure d'effet ({{ config_timezone }})</label>
+                <input
+                  id="effective-at-{{ sensor.id }}"
+                  name="effective_at"
+                  type="datetime-local"
+                  value="{{ default_effective_at }}"
+                  step="60"
+                  required
+                  {% if not assignment_enabled %}disabled{% endif %}
+                >
+              </div>
               <button class="button-primary" type="submit" {% if not assignment_enabled %}disabled{% endif %}>Enregistrer</button>
             </form>
 
@@ -124,7 +136,7 @@
         {% endfor %}
       </section>
 
-      <p class="assignment-help">Le changement est programmé à la prochaine frontière de minute. Les mesures déjà enregistrées ne sont pas réécrites. Un nom d'emplacement déjà existant est réutilisé sans créer de doublon, sans tenir compte de la casse.</p>
+      <p class="assignment-help">Le changement prend effet à la date et à l'heure choisies dans le fuseau {{ config_timezone }}. Tu peux programmer une affectation passée ou future : les mesures déjà enregistrées ne sont pas réécrites et l'historique des affectations est conservé. Un nom d'emplacement déjà existant est réutilisé sans créer de doublon, sans tenir compte de la casse.</p>
       <footer class="page-footer">TempPro Collector <span>·</span> Gestion des affectations</footer>
     </main>
   </div>
