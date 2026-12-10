@@ -9,7 +9,6 @@ class Watchdog:
         self.db = db
         self.database_queue: asyncio.Queue = None
         self.registry = registry
-        self.boxcode = "6459"
         self._catchup_tasks: dict[str, asyncio.Task] = {}
         self.sensors_behind: dict[str, Sensor] = {}
         self._ble_fetch_lock = asyncio.Lock()
@@ -35,8 +34,11 @@ class Watchdog:
         }
 
         for sensor in mapping:
-            cursor = timestamps_by_ble_id.get(sensor.ble_id)
-            if cursor is None:
+            if not sensor.mac_address:
+                continue
+
+            last_sensor = timestamps_by_ble_id.get(sensor.ble_id)
+            if last_sensor is None:
                 sensor.history_catchup_completed = True
                 continue
             sensor.history_cursor_timestamp = (
@@ -49,14 +51,6 @@ class Watchdog:
             while True:
                 await asyncio.sleep(1.0)
                 await self._process_pending_catchups()
-                now_datetime = datetime.now(timezone.utc)
-                # Nightly window processing clock evaluator
-                if (
-                    now_datetime.hour == 0 
-                    and now_datetime.minute == 15
-                    and now_datetime.second == 0
-                ):
-                    await self._process_nightly_recovery()
 
         except asyncio.CancelledError:
             raise
@@ -72,20 +66,6 @@ class Watchdog:
             await asyncio.gather(*tasks, return_exceptions=True)
 
         logging.info("[WATCHDOG] All recovery tasks stopped.")
-
-    async def _process_nightly_recovery(self) -> None:
-        """
-        Private chronological task invoking targeted active dumps on standard data holes.
-        """
-        try:
-            sensors = await self.registry.get_sensors()
-            for sensor in sensors:
-                if sensor.ble_id == self.boxcode:
-                    logging.info("[RECOVERY] Triggering scheduled daily fetch for Ernage...")
-                    await self.follow_up_history(sensor)
-
-        except Exception as e:
-            logging.error(f"[RECOVERY] Nightly recovery window execution aborted: {e}")
 
     async def _fetch_history(self, sensor) -> None:
         """
@@ -186,95 +166,10 @@ class Watchdog:
         except Exception as e:
             logging.error(f"[RECOVERY] Startup sync evaluation collapsed: {e}")
 
-    async def _execute_irm_history_catchup(self, sensor) -> None:
-        """
         Startup sequence recovering missing IRM historical data.
-        """
-        import aiohttp
-        from models import Measure
-
-        logging.info("[IRM] Starting cold-start catchup for Ernage station...")
-
-        try:
-            cursor = sensor.history_cursor_timestamp
-
-            if cursor is None:
-                logging.warning("[IRM] No historical cursor available.")
-                return
-
-            sensor.history_cursor_timestamp = (
-                cursor.replace(tzinfo=timezone.utc)
-                if cursor.tzinfo is None
-                else cursor.astimezone(timezone.utc)
-            )
-
-            current_start = sensor.history_cursor_timestamp
-            end_dt = datetime.now(timezone.utc)
-            
-            logging.info("[IRM] Connecting to Ernage station...")
-            async with aiohttp.ClientSession() as session:
-                while current_start < end_dt:
-                    current_end = min(current_start + timedelta(days=3), end_dt)
-                    buffer = []
-
-                    async with session.get(
-                        "https://opendata.meteo.be/service/ows",
-                        params= {
-                            "service": "WFS",
-                            "version": "2.0.0",
-                            "request": "GetFeature",
-                            "typeNames": "aws:aws_10min",
-                            "outputFormat": "json",
-                            "propertyName": "timestamp,temp_dry_shelter_avg,humidity_rel_shelter_avg",
-                            "cql_filter": f"timestamp BETWEEN '{current_start.strftime('%Y-%m-%dT%H:%M:%S')}' AND '{current_end.strftime('%Y-%m-%dT%H:%M:%S')}' AND code = {self.boxcode}"
-                        },
-                        timeout=30
-                    ) as response:
-                        if response.status != 200:
-                            logging.error(f"[IRM] Data server rejected request with status code: {response.status}")
-                            return
-
-                        # Core parsing iteration over the official IRM JSON matrix structure
-                        for r in (await response.json()).get("features", []):
-                            # Extract and localize the raw timestamp into an aware UTC datetime object
-                            p = r.get("properties", {})
-
-                            # Skip if any required weather metric or timestamp is missing
-                            if not p.get("timestamp") or p.get("temp_dry_shelter_avg") is None or p.get("humidity_rel_shelter_avg") is None:
-                                logging.warning(f"[RECOVERY] Skipping incomplete record. Payload: {p}")
-                                continue
-
-                            buffer.append(Measure(
-                                time=datetime.fromisoformat(p["timestamp"].replace("Z", "+00:00")),
-                                sensor=sensor,
-                                ble_id="",
-                                temperature=round(float(p["temp_dry_shelter_avg"]), 1),
-                                humidity=int(round(float(p["humidity_rel_shelter_avg"])))
-                            ))
-
-                        if buffer:
-                            logging.info(f"[IRM] Successfully parsed {len(buffer)} records. Flushing to database...")
-                            try:
-                                for measure in buffer:
-                                    await self.database_queue.put(measure)
-                            except Exception as db_err:
-                                logging.warning(f"[IRM] Non-blocking database insertion warning: {db_err}")
-                        else:
-                            logging.warning("[IRM] Sync sequence completed but zero valid station metrics were captured.")
-
-                    current_start = current_end
-
-            sensor.history_cursor_timestamp = end_dt
-            sensor.history_catchup_completed = True
-        except Exception as network_error:
-            logging.error(f"[IRM] Asynchronous network extraction sequence collapsed: {network_error}")
-
     async def _run_history_catchup(self, sensor: Sensor) -> None:
         try:
-            if sensor.ble_id == self.boxcode:
-                await self._execute_irm_history_catchup(sensor)
-            else:
-                await self._fetch_history(sensor)
+            await self._fetch_history(sensor)
         finally:
             self._catchup_tasks.pop(sensor.ble_id, None)
     

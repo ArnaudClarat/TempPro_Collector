@@ -19,6 +19,50 @@ CURRENT_LOG_LEVEL = logging.getLevelName(os.getenv("APP_LOG_LEVEL", "INFO").uppe
 DB_CHUNK_SIZE = int(os.getenv("DB_CHUNK_SIZE", 1000))
 DB_INSERT_INTERVAL_SECONDS = int(os.getenv("DB_INSERT_INTERVAL_SECONDS", 1))
 
+# External weather sources. Both collectors share collector/weather.py;
+# source-specific settings remain configurable through the environment.
+AGROMET_ENABLED = os.getenv("AGROMET_ENABLED", "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+AGROMET_API_TOKEN = os.getenv("AGROMET_API_TOKEN", "").strip()
+AGROMET_STATION_ID = int(os.getenv("AGROMET_STATION_ID", "19"))
+AGROMET_INITIAL_BACKFILL_DAYS = int(os.getenv("AGROMET_INITIAL_BACKFILL_DAYS", "30"))
+AGROMET_REFRESH_DAYS = int(os.getenv("AGROMET_REFRESH_DAYS", "7"))
+AGROMET_POLL_INTERVAL_SECONDS = int(os.getenv("AGROMET_POLL_INTERVAL_SECONDS", "600"))
+AGROMET_REQUEST_TIMEOUT_SECONDS = int(os.getenv("AGROMET_REQUEST_TIMEOUT_SECONDS", "60"))
+
+# IRM remains enabled in FULL_PRODUCTION, as it was in the Watchdog recovery path.
+IRM_SENSOR_ID = int(os.getenv("IRM_SENSOR_ID", "6459"))
+IRM_STATION_CODE = os.getenv("IRM_STATION_CODE", "6459").strip()
+IRM_INITIAL_BACKFILL_DAYS = int(os.getenv("IRM_INITIAL_BACKFILL_DAYS", "30"))
+IRM_REFRESH_DAYS = int(os.getenv("IRM_REFRESH_DAYS", "3"))
+IRM_POLL_INTERVAL_SECONDS = int(os.getenv("IRM_POLL_INTERVAL_SECONDS", "600"))
+IRM_REQUEST_TIMEOUT_SECONDS = int(os.getenv("IRM_REQUEST_TIMEOUT_SECONDS", "60"))
+
+if AGROMET_ENABLED and not AGROMET_API_TOKEN:
+    raise ValueError("AGROMET_API_TOKEN is required when AGROMET_ENABLED is true.")
+
+_positive_weather_settings = {
+    "AGROMET_STATION_ID": AGROMET_STATION_ID,
+    "AGROMET_INITIAL_BACKFILL_DAYS": AGROMET_INITIAL_BACKFILL_DAYS,
+    "AGROMET_REFRESH_DAYS": AGROMET_REFRESH_DAYS,
+    "AGROMET_POLL_INTERVAL_SECONDS": AGROMET_POLL_INTERVAL_SECONDS,
+    "AGROMET_REQUEST_TIMEOUT_SECONDS": AGROMET_REQUEST_TIMEOUT_SECONDS,
+    "IRM_SENSOR_ID": IRM_SENSOR_ID,
+    "IRM_INITIAL_BACKFILL_DAYS": IRM_INITIAL_BACKFILL_DAYS,
+    "IRM_REFRESH_DAYS": IRM_REFRESH_DAYS,
+    "IRM_POLL_INTERVAL_SECONDS": IRM_POLL_INTERVAL_SECONDS,
+    "IRM_REQUEST_TIMEOUT_SECONDS": IRM_REQUEST_TIMEOUT_SECONDS,
+}
+_invalid_weather_settings = [
+    name for name, value in _positive_weather_settings.items() if value < 1
+]
+if _invalid_weather_settings or not IRM_STATION_CODE:
+    raise ValueError(
+        "Invalid weather configuration: "
+        + ", ".join(_invalid_weather_settings or ["IRM_STATION_CODE"])
+    )
+
 # Optional Web interface.
 UI_ENABLED = os.getenv("UI_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 UI_HOST = os.getenv("UI_HOST", "127.0.0.1").strip()

@@ -124,6 +124,64 @@ class Database:
             logging.error(f"[DATABASE] Batch measurement insertion sequence failed: {e}")
             raise e
 
+    async def get_latest_measure_time(self, sensor_id: int) -> Optional[datetime]:
+        """Return the latest stored timestamp for a sensor (measures.time is UTC-naive)."""
+        if self.pool is None:
+            raise RuntimeError("Database pool is not initialized for weather collection.")
+
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT MAX(time) FROM public.measures WHERE sensor_id = %s;",
+                    (sensor_id,),
+                )
+                row = await cur.fetchone()
+
+        return row[0] if row else None
+
+    async def insert_weather_measures(
+        self, sensor_id: int, measures: List[tuple]
+    ) -> int:
+        """Upsert provider observations without touching the BLE ingestion queue.
+
+        Each row contains (UTC-naive timestamp, temperature, humidity,
+        precipitation, solar_radiation, wind_speed).
+        """
+        if not measures:
+            return 0
+        if self.pool is None:
+            raise RuntimeError("Database pool is not initialized for weather insertion.")
+
+        query = """
+            INSERT INTO public.measures (
+                time, sensor_id, temperature, humidity, battery_raw,
+                precipitation, solar_radiation, wind_speed
+            )
+            VALUES (%s, %s, %s, %s, NULL, %s, %s, %s)
+            ON CONFLICT (sensor_id, time) DO UPDATE SET
+                temperature = EXCLUDED.temperature,
+                humidity = EXCLUDED.humidity,
+                precipitation = COALESCE(EXCLUDED.precipitation, measures.precipitation),
+                solar_radiation = COALESCE(EXCLUDED.solar_radiation, measures.solar_radiation),
+                wind_speed = COALESCE(EXCLUDED.wind_speed, measures.wind_speed);
+        """
+        bindings = [
+            (timestamp, sensor_id, temperature, humidity, precipitation, solar, wind)
+            for timestamp, temperature, humidity, precipitation, solar, wind in measures
+        ]
+
+        async with self.pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.executemany(query, bindings)
+
+        logging.info(
+            "[DATABASE] Inserted/refreshed %s weather measure(s) for sensor %s.",
+            len(bindings),
+            sensor_id,
+        )
+        return len(bindings)
+
     async def insert_sensor(self, sensor: Sensor) -> int:
         """
         Registers a newly discovered hardware sensor and creates its default location

@@ -3,13 +3,20 @@ from datetime import datetime, timezone
 from bleak import BleakScanner
 from typing import Optional
 
-from config import EXECUTION_MODE, CURRENT_LOG_LEVEL, UI_ENABLED, UI_PORT
+from config import (
+    EXECUTION_MODE,
+    CURRENT_LOG_LEVEL,
+    UI_ENABLED,
+    UI_PORT,
+    AGROMET_ENABLED,
+)
 from decoder import MeasureParser
 from db import Database
 from mapping import SensorRegistry
 from watchdog import Watchdog
 from buckets import BucketsManager
 from interface import supervise_interface
+from weather import IRMCollector, AgrometCollector
 
 logging.basicConfig(
     level=CURRENT_LOG_LEVEL,
@@ -109,6 +116,7 @@ async def main():
     decoder_task = None
     watchdog_task = None
     ui_task = None
+    weather_tasks = []
     stop_event = asyncio.Event()
 
     scanner = BleScanner()
@@ -151,6 +159,29 @@ async def main():
             db_worker_task.add_done_callback(handle_task_result)
             decoder_task.add_done_callback(handle_task_result)
 
+        if EXECUTION_MODE == "FULL_PRODUCTION":
+            weather_tasks.append(
+                asyncio.create_task(
+                    IRMCollector(database).run(),
+                    name="irm-weather-collector",
+                )
+            )
+            if AGROMET_ENABLED:
+                weather_tasks.append(
+                    asyncio.create_task(
+                        AgrometCollector(database).run(),
+                        name="agromet-weather-collector",
+                    )
+                )
+            for task in weather_tasks:
+                task.add_done_callback(handle_task_result)
+        elif AGROMET_ENABLED:
+            logger.warning(
+                "[AGROMET] Collection is enabled but APP_EXECUTION_MODE is %s; "
+                "weather writes require FULL_PRODUCTION.",
+                EXECUTION_MODE,
+            )
+
         if UI_ENABLED:
             ui_task = asyncio.create_task(
                 supervise_interface(stop_event, UI_PORT, sensor_registry=sensor_registry),
@@ -181,6 +212,11 @@ async def main():
         if ui_task is not None:
             ui_task.cancel()
             await asyncio.gather(ui_task, return_exceptions=True)
+
+        for task in weather_tasks:
+            task.cancel()
+        if weather_tasks:
+            await asyncio.gather(*weather_tasks, return_exceptions=True)
 
         if scanner is not None:
             await scanner.stop_scanning()

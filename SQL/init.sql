@@ -66,7 +66,10 @@ CREATE TABLE public.measures (
         REFERENCES public.sensors(id) ON DELETE CASCADE,
     time TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     temperature REAL NOT NULL,
-    humidity INT NOT NULL,
+    humidity DOUBLE PRECISION NOT NULL,
+    precipitation DOUBLE PRECISION,
+    solar_radiation DOUBLE PRECISION,
+    wind_speed DOUBLE PRECISION,
     battery_raw INT,
 
     PRIMARY KEY (id, time),
@@ -77,6 +80,15 @@ CREATE TABLE public.measures (
 -- stored without timezone information.
 COMMENT ON COLUMN public.measures.time IS
     'UTC timestamp stored without timezone information.';
+
+COMMENT ON COLUMN public.measures.precipitation IS
+    'Hourly accumulated precipitation in millimeters (mm).';
+
+COMMENT ON COLUMN public.measures.solar_radiation IS
+    'Hourly solar radiation value in W/m².';
+
+COMMENT ON COLUMN public.measures.wind_speed IS
+    'Wind speed at 2m in meters per second (m/s).';
 
 -- 5. TimescaleDB hypertable
 SELECT create_hypertable(
