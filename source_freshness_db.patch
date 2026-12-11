@@ -1,0 +1,439 @@
+diff --git a/.env.example b/.env.example
+index b4ba665..b96402b 100644
+--- a/.env.example
++++ b/.env.example
+@@ -52,7 +52,6 @@ UI_USERNAME=admin
+ UI_PASSWORD_HASH=
+ UI_SESSION_IDLE_MINUTES=30
+ UI_SESSION_MAX_HOURS=12
+-UI_STALE_AFTER_MINUTES=5
+ 
+ # Dedicated SELECT-only PostgreSQL account for the dashboard.
+ UI_DB_USER=tempro_ui
+diff --git a/SQL/create_ui_role.sql b/SQL/create_ui_role.sql
+index e089352..ed8a2cf 100644
+--- a/SQL/create_ui_role.sql
++++ b/SQL/create_ui_role.sql
+@@ -10,6 +10,7 @@ GRANT SELECT ON TABLE
+     public.locations,
+     public.sensor_assignments,
+     public.sensor_sources,
++    public.data_sources,
+     public.measures
+ TO tempro_ui;
+ 
+diff --git a/SQL/init.sql b/SQL/init.sql
+index 0a34543..52dfbee 100755
+--- a/SQL/init.sql
++++ b/SQL/init.sql
+@@ -29,7 +29,25 @@ CREATE TABLE public.sensors (
+     mac_address VARCHAR(17) UNIQUE
+ );
+ 
+--- 2.1 Sources and brands associated with sensors
++-- 2.1 Source catalog and freshness policy (one policy per source)
++CREATE TABLE public.data_sources (
++    source_type TEXT NOT NULL
++        CHECK (source_type IN ('brand', 'provider', 'network')),
++    name TEXT NOT NULL,
++    stale_after_minutes INTEGER
++        CHECK (stale_after_minutes IS NULL OR stale_after_minutes > 0),
++    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    CONSTRAINT pk_data_sources PRIMARY KEY (source_type, name)
++);
++
++INSERT INTO public.data_sources (source_type, name, stale_after_minutes)
++VALUES
++    ('brand', 'ThermoPro', 5),
++    ('provider', 'IRM', 30),
++    ('provider', 'Agromet', 90),
++    ('network', 'PAMESeb', NULL);
++
++-- 2.2 Sources and brands associated with sensors
+ CREATE TABLE public.sensor_sources (
+     id SERIAL PRIMARY KEY,
+     sensor_id INT NOT NULL
+@@ -40,11 +58,17 @@ CREATE TABLE public.sensor_sources (
+     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ 
+     CONSTRAINT uq_sensor_sources
+-        UNIQUE (sensor_id, source_type, name)
++        UNIQUE (sensor_id, source_type, name),
++    CONSTRAINT fk_sensor_sources_data_source
++        FOREIGN KEY (source_type, name)
++        REFERENCES public.data_sources (source_type, name)
++        ON UPDATE CASCADE ON DELETE RESTRICT
+ );
+ 
+ CREATE INDEX idx_sensor_sources_sensor
+     ON public.sensor_sources (sensor_id);
++CREATE INDEX idx_sensor_sources_source
++    ON public.sensor_sources (source_type, name);
+ 
+ -- 3. Temporal sensor assignments
+ CREATE TABLE public.sensor_assignments (
+diff --git a/SQL/migrate_source_freshness.sql b/SQL/migrate_source_freshness.sql
+new file mode 100644
+index 0000000..b1b1d01
+--- /dev/null
++++ b/SQL/migrate_source_freshness.sql
+@@ -0,0 +1,63 @@
++-- Store freshness thresholds once per source, not in Python conditionals.
++-- Run as a database administrator while connected to thermopro.
++BEGIN;
++
++CREATE TABLE IF NOT EXISTS public.data_sources (
++    source_type TEXT NOT NULL
++        CHECK (source_type IN ('brand', 'provider', 'network')),
++    name TEXT NOT NULL,
++    stale_after_minutes INTEGER
++        CHECK (stale_after_minutes IS NULL OR stale_after_minutes > 0),
++    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    CONSTRAINT pk_data_sources PRIMARY KEY (source_type, name)
++);
++
++-- Seed the initial source-owned policies without overwriting existing DB configuration.
++INSERT INTO public.data_sources (source_type, name, stale_after_minutes)
++VALUES
++    ('brand', 'ThermoPro', 5),
++    ('provider', 'IRM', 30),
++    ('provider', 'Agromet', 90),
++    ('network', 'PAMESeb', NULL)
++ON CONFLICT (source_type, name) DO NOTHING;
++
++-- Ensure existing physical ThermoPro devices have their brand association.
++INSERT INTO public.sensor_sources (sensor_id, source_type, name)
++SELECT id, 'brand', 'ThermoPro'
++FROM public.sensors
++WHERE mac_address IS NOT NULL
++ON CONFLICT (sensor_id, source_type, name) DO NOTHING;
++
++-- Preserve source metadata already attached to sensors, without inventing thresholds.
++INSERT INTO public.data_sources (source_type, name, stale_after_minutes)
++SELECT DISTINCT ss.source_type, ss.name, NULL
++FROM public.sensor_sources AS ss
++ON CONFLICT (source_type, name) DO NOTHING;
++
++DO $$
++BEGIN
++    IF NOT EXISTS (
++        SELECT 1
++        FROM pg_constraint
++        WHERE conrelid = 'public.sensor_sources'::regclass
++          AND conname = 'fk_sensor_sources_data_source'
++    ) THEN
++        ALTER TABLE public.sensor_sources
++            ADD CONSTRAINT fk_sensor_sources_data_source
++            FOREIGN KEY (source_type, name)
++            REFERENCES public.data_sources (source_type, name)
++            ON UPDATE CASCADE ON DELETE RESTRICT;
++    END IF;
++END $$;
++
++CREATE INDEX IF NOT EXISTS idx_sensor_sources_source
++    ON public.sensor_sources (source_type, name);
++
++ALTER TABLE public.data_sources OWNER TO aclarat;
++GRANT SELECT ON public.data_sources TO importer, tempro_ui;
++
++COMMIT;
++
++SELECT source_type, name, stale_after_minutes
++FROM public.data_sources
++ORDER BY source_type, name;
+diff --git a/collector/config.py b/collector/config.py
+index 7f91c02..abaa04d 100644
+--- a/collector/config.py
++++ b/collector/config.py
+@@ -81,7 +81,6 @@ UI_USERNAME = os.getenv("UI_USERNAME", "admin").strip()
+ UI_PASSWORD_HASH = os.getenv("UI_PASSWORD_HASH", "").strip()
+ UI_SESSION_IDLE_MINUTES = int(os.getenv("UI_SESSION_IDLE_MINUTES", "30"))
+ UI_SESSION_MAX_HOURS = int(os.getenv("UI_SESSION_MAX_HOURS", "12"))
+-UI_STALE_AFTER_MINUTES = int(os.getenv("UI_STALE_AFTER_MINUTES", "5"))
+ 
+ # The Web interface uses its own restricted PostgreSQL role. It deliberately does not
+ # inherit PG_USER / PG_PASSWORD, which belong to the collector's privileged connection.
+@@ -104,5 +103,3 @@ if not UI_USERNAME:
+     raise ValueError("UI_USERNAME must not be empty.")
+ if UI_SESSION_IDLE_MINUTES < 1 or UI_SESSION_MAX_HOURS < 1:
+     raise ValueError("UI session durations must be positive.")
+-if UI_STALE_AFTER_MINUTES < 1:
+-    raise ValueError("UI_STALE_AFTER_MINUTES must be positive.")
+diff --git a/collector/db.py b/collector/db.py
+index 6f4059f..979100a 100644
+--- a/collector/db.py
++++ b/collector/db.py
+@@ -7,7 +7,6 @@ from datetime import timezone, datetime
+ from config import EXECUTION_MODE, DB_CHUNK_SIZE, DB_INSERT_INTERVAL_SECONDS
+ from models import Measure, Sensor, Location
+ from assignment_service import assign_sensor_location as persist_sensor_location
+-from freshness import get_stale_after_minutes
+ 
+ class Database:
+     def __init__(self):
+@@ -237,6 +236,15 @@ class Database:
+                                 (sensor_id, sensor.location.db_id)
+                             )
+ 
++                        await cur.execute(
++                            """
++                            INSERT INTO public.sensor_sources (sensor_id, source_type, name)
++                            VALUES (%s, 'brand', 'ThermoPro')
++                            ON CONFLICT (sensor_id, source_type, name) DO NOTHING;
++                            """,
++                            (sensor_id,),
++                        )
++
+             logging.info(f"[DATABASE Info] Registered new hardware signature {sensor.ble_id} with database reference ID: {sensor_id}")
+             return sensor_id
+         except Exception as e:
+@@ -281,18 +289,25 @@ class Database:
+                 s.ble_id,
+                 s.mac_address,
+                 MAX(m.time) AS last_time,
+-                source.brand,
+-                source.provider
++                freshness.stale_after_minutes
+             FROM public.measures AS m
+             JOIN public.sensors AS s ON m.sensor_id = s.id
+             LEFT JOIN LATERAL (
+-                SELECT
+-                    MAX(name) FILTER (WHERE source_type = 'brand') AS brand,
+-                    MAX(name) FILTER (WHERE source_type = 'provider') AS provider
+-                FROM public.sensor_sources
+-                WHERE sensor_id = s.id
+-            ) AS source ON TRUE
+-            GROUP BY s.id, s.ble_id, s.mac_address, source.brand, source.provider;
++                SELECT ds.stale_after_minutes
++                FROM public.sensor_sources AS ss
++                JOIN public.data_sources AS ds
++                  ON ds.source_type = ss.source_type
++                 AND ds.name = ss.name
++                WHERE ss.sensor_id = s.id
++                  AND ds.stale_after_minutes IS NOT NULL
++                ORDER BY CASE ss.source_type
++                    WHEN 'provider' THEN 1
++                    WHEN 'brand' THEN 2
++                    ELSE 3
++                END, ds.name
++                LIMIT 1
++            ) AS freshness ON TRUE
++            GROUP BY s.id, s.ble_id, s.mac_address, freshness.stale_after_minutes;
+         """
+         timestamps = []
+ 
+@@ -301,7 +316,7 @@ class Database:
+                 async with conn.cursor() as cur:
+                     await cur.execute(query)
+                     rows = await cur.fetchall()
+-                    for db_id, ble_id, mac_address, last_time, source_brand, source_provider in rows:
++                    for db_id, ble_id, mac_address, last_time, stale_after_minutes in rows:
+                         if last_time:
+                             timestamps.append(Sensor(
+                                 db_id=db_id,
+@@ -309,10 +324,7 @@ class Database:
+                                 mac_address=mac_address,
+                                 location=None,
+                                 history_cursor_timestamp=last_time.replace(tzinfo=timezone.utc) if last_time.tzinfo is None else last_time,
+-                                stale_after_minutes=get_stale_after_minutes(
+-                                    source_brand=source_brand,
+-                                    source_provider=source_provider,
+-                                ),
++                                stale_after_minutes=stale_after_minutes,
+                                 has_data_gap=False,
+                                 history_catchup_completed=False
+                             ))
+diff --git a/collector/freshness.py b/collector/freshness.py
+deleted file mode 100644
+index 84a1aff..0000000
+--- a/collector/freshness.py
++++ /dev/null
+@@ -1,14 +0,0 @@
+-from config import UI_STALE_AFTER_MINUTES
+-
+-
+-def get_stale_after_minutes(
+-    source_brand: str | None = None, source_provider: str | None = None
+-) -> int:
+-    """Return the same source-specific stale threshold used by the dashboard."""
+-    if source_provider == "Agromet":
+-        return 90
+-    if source_provider == "IRM":
+-        return 30
+-    if source_brand == "ThermoPro":
+-        return 5
+-    return UI_STALE_AFTER_MINUTES
+diff --git a/collector/interface.py b/collector/interface.py
+index 5fd97f7..cb669f3 100644
+--- a/collector/interface.py
++++ b/collector/interface.py
+@@ -15,7 +15,6 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
+ from psycopg.conninfo import make_conninfo
+ 
+ from assignment_service import assign_sensor_location as persist_sensor_location
+-from freshness import get_stale_after_minutes
+ from psycopg_pool import AsyncConnectionPool
+ 
+ from config import (
+@@ -30,7 +29,6 @@ from config import (
+     UI_PORT,
+     UI_SESSION_IDLE_MINUTES,
+     UI_SESSION_MAX_HOURS,
+-    UI_STALE_AFTER_MINUTES,
+     UI_USERNAME,
+ )
+ 
+@@ -115,7 +113,7 @@ def _parse_local_datetime(value: str) -> datetime:
+ 
+ 
+ def _relative_age(
+-    value: datetime | None, now: datetime, stale_after_minutes: int
++    value: datetime | None, now: datetime, stale_after_minutes: int | None
+ ) -> tuple[str, str]:
+     if value is None:
+         return "Aucune mesure", "unknown"
+@@ -132,6 +130,9 @@ def _relative_age(
+     else:
+         label = f"Il y a {seconds // 86400} j"
+ 
++    if stale_after_minutes is None:
++        return label, "unconfigured"
++
+     state = "recent" if age <= timedelta(minutes=stale_after_minutes) else "stale"
+     return label, state
+ 
+@@ -449,6 +450,7 @@ async def _load_dashboard_data(app: web.Application) -> dict:
+                     source.brand,
+                     source.provider,
+                     source.network,
++                    freshness.stale_after_minutes,
+                     l.name AS location_name,
+                     latest.time,
+                     latest.temperature,
+@@ -473,6 +475,21 @@ async def _load_dashboard_data(app: web.Application) -> dict:
+                     FROM public.sensor_sources
+                     WHERE sensor_id = s.id
+                 ) AS source ON TRUE
++                LEFT JOIN LATERAL (
++                    SELECT ds.stale_after_minutes
++                    FROM public.sensor_sources AS ss
++                    JOIN public.data_sources AS ds
++                      ON ds.source_type = ss.source_type
++                     AND ds.name = ss.name
++                    WHERE ss.sensor_id = s.id
++                      AND ds.stale_after_minutes IS NOT NULL
++                    ORDER BY CASE ss.source_type
++                        WHEN 'provider' THEN 1
++                        WHEN 'brand' THEN 2
++                        ELSE 3
++                    END, ds.name
++                    LIMIT 1
++                ) AS freshness ON TRUE
+                 LEFT JOIN LATERAL (
+                     SELECT m.time, m.temperature, m.humidity, m.battery_raw
+                     FROM public.measures AS m
+@@ -490,16 +507,13 @@ async def _load_dashboard_data(app: web.Application) -> dict:
+     for row in sensor_rows:
+         (
+             sensor_id, ble_id, mac_address, source_brand, source_provider,
+-            source_network, location_name, sample_time, temperature, humidity,
+-            battery_raw,
++            source_network, source_stale_after_minutes, location_name, sample_time,
++            temperature, humidity, battery_raw,
+         ) = row
+         sample_time_utc = sample_time
+         sample_time_local = _local_time(sample_time)
+ 
+-        stale_after_minutes = get_stale_after_minutes(
+-            source_brand=source_brand,
+-            source_provider=source_provider,
+-        )
++        stale_after_minutes = source_stale_after_minutes
+ 
+         source_label = " · ".join(
+             value for value in (source_provider, source_brand, source_network) if value
+@@ -538,7 +552,6 @@ async def _load_dashboard_data(app: web.Application) -> dict:
+             "latest_measurement": latest_local.strftime("%d/%m/%Y %H:%M:%S") if latest_local else "Aucune",
+         },
+         "sensors": sensors,
+-        "stale_after_minutes": UI_STALE_AFTER_MINUTES,
+     }
+ 
+ 
+@@ -780,7 +793,6 @@ async def dashboard(request: web.Request) -> web.Response:
+         data = {
+             "summary": None,
+             "sensors": [],
+-            "stale_after_minutes": UI_STALE_AFTER_MINUTES,
+         }
+         error = request.app["db_error"] or "Impossible de charger les données du tableau de bord."
+         status = 503
+diff --git a/collector/templates/dashboard.html b/collector/templates/dashboard.html
+index f8c1608..642463f 100644
+--- a/collector/templates/dashboard.html
++++ b/collector/templates/dashboard.html
+@@ -101,7 +101,11 @@
+                       </td>
+                       <td>
+                         <span>{{ sensor.source_label }}</span>
+-                        <small class="cell-subtext">Seuil : {{ sensor.stale_after_minutes }} min</small>
++                        {% if sensor.stale_after_minutes is not none %}
++                          <small class="cell-subtext">Seuil : {{ sensor.stale_after_minutes }} min</small>
++                        {% else %}
++                          <small class="cell-subtext">Seuil non configuré</small>
++                        {% endif %}
+                       </td>
+                       <td><strong class="reading reading-temperature">{{ sensor.temperature }}{% if sensor.temperature != "—" %}<span> °C</span>{% endif %}</strong></td>
+                       <td><strong class="reading">{{ sensor.humidity }}{% if sensor.humidity != "—" %}<span> %</span>{% endif %}</strong></td>
+@@ -115,6 +119,8 @@
+                           <span class="status-pill status-recent"><span></span> Récente</span>
+                         {% elif sensor.state == "stale" %}
+                           <span class="status-pill status-stale"><span></span> Ancienne</span>
++                        {% elif sensor.state == "unconfigured" %}
++                          <span class="status-pill status-unknown"><span></span> Seuil non configuré</span>
+                         {% else %}
+                           <span class="status-pill status-unknown"><span></span> Aucune donnée</span>
+                         {% endif %}
+diff --git a/collector/watchdog.py b/collector/watchdog.py
+index cac76c4..432201b 100644
+--- a/collector/watchdog.py
++++ b/collector/watchdog.py
+@@ -53,29 +53,23 @@ class Watchdog:
+             )
+ 
+             stale_after_minutes = last_sensor.stale_after_minutes
+-            stale_after = timedelta(minutes=stale_after_minutes)
+             data_age = max(
+                 datetime.now(timezone.utc) - sensor.history_cursor_timestamp,
+                 timedelta(0),
+             )
+-            if data_age <= stale_after:
++
++            if stale_after_minutes is None:
++                sensor.history_catchup_completed = True
++                logging.info("[RECOVERY] %s: no source threshold; skipped.", sensor.ble_id)
++                continue
++
++            if data_age <= timedelta(minutes=stale_after_minutes):
+                 sensor.history_catchup_completed = True
+-                logging.info(
+-                    "[RECOVERY] Skipping startup catchup for %s (%s): "
+-                    "last persisted measure is %.0f seconds old "
+-                    "(dashboard threshold: %s minutes).",
+-                    sensor.location.name if sensor.location else "Unassigned",
+-                    sensor.ble_id,
+-                    max(0.0, data_age.total_seconds()),
+-                    stale_after_minutes,
+-                )
++                logging.info("[RECOVERY] %s fresh; skipped (%s min).", sensor.ble_id, stale_after_minutes)
+                 continue
+ 
+             logging.info(
+-                "[RECOVERY] Startup gap detected for %s (%s): "
+-                "last persisted measure is %.1f minutes old "
+-                "(dashboard threshold: %s minutes).",
+-                sensor.location.name if sensor.location else "Unassigned",
++                "[RECOVERY] %s stale (%.1f min; threshold %s); starting.",
+                 sensor.ble_id,
+                 data_age.total_seconds() / 60,
+                 stale_after_minutes,

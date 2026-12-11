@@ -29,7 +29,7 @@ class Watchdog:
         last_timestamps = await self.db.get_last_timestamps_per_sensor()
 
         timestamps_by_ble_id = {
-            sensor.ble_id: sensor.history_cursor_timestamp
+            sensor.ble_id: sensor
             for sensor in last_timestamps
         }
 
@@ -41,10 +41,42 @@ class Watchdog:
             if last_sensor is None:
                 sensor.history_catchup_completed = True
                 continue
+
+            cursor = last_sensor.history_cursor_timestamp
             sensor.history_cursor_timestamp = (
                 cursor.replace(tzinfo=timezone.utc)
                 if cursor.tzinfo is None
                 else cursor.astimezone(timezone.utc)
+            )
+
+            # Use exactly the same per-source freshness threshold as the dashboard.
+            stale_after_minutes = last_sensor.stale_after_minutes
+            stale_after = timedelta(minutes=stale_after_minutes)
+            data_age = max(
+                datetime.now(timezone.utc) - sensor.history_cursor_timestamp,
+                timedelta(0),
+            )
+            if data_age <= stale_after:
+                sensor.history_catchup_completed = True
+                logging.info(
+                    "[RECOVERY] Skipping startup catchup for %s (%s): "
+                    "last persisted measure is %.0f seconds old "
+                    "(dashboard threshold: %s minutes).",
+                    sensor.location.name if sensor.location else "Unassigned",
+                    sensor.ble_id,
+                    max(0.0, data_age.total_seconds()),
+                    stale_after_minutes,
+                )
+                continue
+
+            logging.info(
+                "[RECOVERY] Startup gap detected for %s (%s): "
+                "last persisted measure is %.1f minutes old "
+                "(dashboard threshold: %s minutes).",
+                sensor.location.name if sensor.location else "Unassigned",
+                sensor.ble_id,
+                data_age.total_seconds() / 60,
+                stale_after_minutes,
             )
             await self._run_history_catchup(sensor)
         try:
@@ -166,7 +198,6 @@ class Watchdog:
         except Exception as e:
             logging.error(f"[RECOVERY] Startup sync evaluation collapsed: {e}")
 
-        Startup sequence recovering missing IRM historical data.
     async def _run_history_catchup(self, sensor: Sensor) -> None:
         try:
             await self._fetch_history(sensor)

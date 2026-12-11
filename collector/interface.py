@@ -1,8 +1,4 @@
-import asyncio
-import hashlib
-import logging
-import secrets
-import time
+import asyncio, hashlib, logging, secrets, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -29,7 +25,6 @@ from config import (
     UI_PORT,
     UI_SESSION_IDLE_MINUTES,
     UI_SESSION_MAX_HOURS,
-    UI_STALE_AFTER_MINUTES,
     UI_USERNAME,
 )
 
@@ -46,7 +41,6 @@ BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
 
-
 def _template_environment() -> Environment:
     return Environment(
         loader=FileSystemLoader(TEMPLATE_DIR),
@@ -54,10 +48,8 @@ def _template_environment() -> Environment:
         enable_async=True,
     )
 
-
 def _session_key(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
 
 def _local_time(value: datetime | None) -> datetime | None:
     if value is None:
@@ -70,7 +62,6 @@ def _local_time(value: datetime | None) -> datetime | None:
         logger.warning("Unknown timezone %r; displaying dashboard timestamps in UTC.", LOCAL_TZ_NAME)
         zone = timezone.utc
     return value.astimezone(zone)
-
 
 def _parse_local_datetime(value: str) -> datetime:
     """Parse an HTML datetime-local value in the configured local timezone.
@@ -112,8 +103,7 @@ def _parse_local_datetime(value: str) -> datetime:
 
     return valid_candidates[0]
 
-
-def _relative_age(value: datetime | None, now: datetime) -> tuple[str, str]:
+def _relative_age(value: datetime | None, now: datetime, stale_after_minutes: int | None) -> tuple[str, str]:
     if value is None:
         return "Aucune mesure", "unknown"
 
@@ -129,14 +119,15 @@ def _relative_age(value: datetime | None, now: datetime) -> tuple[str, str]:
     else:
         label = f"Il y a {seconds // 86400} j"
 
-    state = "recent" if age <= timedelta(minutes=UI_STALE_AFTER_MINUTES) else "stale"
-    return label, state
+    if stale_after_minutes is None:
+        return label, "unknown"
 
+    state = "recent" if age <= timedelta(minutes=stale_after_minutes) else "stale"
+    return label, state
 
 async def healthz(_request: web.Request) -> web.Response:
     """Return the liveness status of the Web interface."""
     return web.json_response({"status": "ok"})
-
 
 @web.middleware
 async def security_headers_middleware(request: web.Request, handler):
@@ -157,7 +148,6 @@ async def security_headers_middleware(request: web.Request, handler):
     if request.path not in {"/healthz"} and not request.path.startswith("/static/"):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
-
 
 @web.middleware
 async def authentication_middleware(request: web.Request, handler):
@@ -200,7 +190,6 @@ async def authentication_middleware(request: web.Request, handler):
     request["session"] = session
     return await handler(request)
 
-
 def _new_login_csrf(app: web.Application) -> str:
     now = time.time()
     tokens = app["login_csrf"]
@@ -210,7 +199,6 @@ def _new_login_csrf(app: web.Application) -> str:
     token = secrets.token_urlsafe(24)
     tokens[token] = now + LOGIN_CSRF_LIFETIME_SECONDS
     return token
-
 
 def _failed_login_count(app: web.Application, remote: str) -> int:
     now = time.time()
@@ -222,10 +210,8 @@ def _failed_login_count(app: web.Application, remote: str) -> int:
     app["login_attempts"][remote] = attempts
     return len(attempts)
 
-
 def _record_failed_login(app: web.Application, remote: str) -> None:
     app["login_attempts"].setdefault(remote, []).append(time.time())
-
 
 def _prune_expired_sessions(app: web.Application, now: float) -> None:
     idle_limit = UI_SESSION_IDLE_MINUTES * 60
@@ -234,13 +220,11 @@ def _prune_expired_sessions(app: web.Application, now: float) -> None:
         if now - session["last_seen"] > idle_limit or now - session["created_at"] > absolute_limit:
             app["sessions"].pop(key, None)
 
-
 def _verify_password(password_hash: str, password: str) -> bool:
     try:
         return PasswordHasher().verify(password_hash, password)
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         return False
-
 
 async def login_page(request: web.Request) -> web.Response:
     csrf_token = _new_login_csrf(request.app)
@@ -252,7 +236,6 @@ async def login_page(request: web.Request) -> web.Response:
         auth_configured=bool(UI_PASSWORD_HASH),
     )
     return web.Response(text=html, content_type="text/html")
-
 
 async def login_submit(request: web.Request) -> web.Response:
     try:
@@ -304,7 +287,6 @@ async def login_submit(request: web.Request) -> web.Response:
     )
     return response
 
-
 async def logout(request: web.Request) -> web.Response:
     try:
         form = await request.post()
@@ -323,7 +305,6 @@ async def logout(request: web.Request) -> web.Response:
     response = web.HTTPFound(location="/login")
     response.del_cookie(SESSION_COOKIE, path=SESSION_COOKIE_PATH)
     return response
-
 
 async def _open_readonly_pool(app: web.Application) -> None:
     if not UI_DB_USER or not UI_DB_PASSWORD:
@@ -354,14 +335,12 @@ async def _open_readonly_pool(app: web.Application) -> None:
     app["db_error"] = None
     logger.info("[UI] Connected to PostgreSQL using the dedicated read-only role.")
 
-
 async def _ensure_readonly_pool(app: web.Application) -> None:
     if app["db_pool"] is not None and not app["db_pool"].closed:
         return
     async with app["db_lock"]:
         if app["db_pool"] is None or app["db_pool"].closed:
             await _open_readonly_pool(app)
-
 
 async def _open_assignment_pool(app: web.Application) -> None:
     if not UI_ASSIGN_DB_USER or not UI_ASSIGN_DB_PASSWORD:
@@ -398,14 +377,12 @@ async def _open_assignment_pool(app: web.Application) -> None:
     app["assignment_db_error"] = None
     logger.info("[UI] Connected to PostgreSQL using the restricted assignment role.")
 
-
 async def _ensure_assignment_pool(app: web.Application) -> None:
     if app["assignment_db_pool"] is not None and not app["assignment_db_pool"].closed:
         return
     async with app["assignment_db_lock"]:
         if app["assignment_db_pool"] is None or app["assignment_db_pool"].closed:
             await _open_assignment_pool(app)
-
 
 async def _load_dashboard_data(app: web.Application) -> dict:
     await _ensure_readonly_pool(app)
@@ -443,6 +420,10 @@ async def _load_dashboard_data(app: web.Application) -> dict:
                     s.id,
                     s.ble_id,
                     s.mac_address,
+                    source.brand,
+                    source.provider,
+                    source.network,
+                    source.stale_after_minutes,
                     l.name AS location_name,
                     latest.time,
                     latest.temperature,
@@ -460,6 +441,15 @@ async def _load_dashboard_data(app: web.Application) -> dict:
                 ) AS current_assignment ON TRUE
                 LEFT JOIN public.locations AS l ON l.id = current_assignment.location_id
                 LEFT JOIN LATERAL (
+                    SELECT
+                        MAX(name) FILTER (WHERE source_type = 'brand') AS brand,
+                        MAX(name) FILTER (WHERE source_type = 'provider') AS provider,
+                        MAX(name) FILTER (WHERE source_type = 'network') AS network,
+                        MIN(stale_after_minutes) FILTER (WHERE stale_after_minutes > 0) AS stale_after_minutes
+                    FROM public.sensor_sources
+                    WHERE sensor_id = s.id
+                ) AS source ON TRUE
+                LEFT JOIN LATERAL (
                     SELECT m.time, m.temperature, m.humidity, m.battery_raw
                     FROM public.measures AS m
                     WHERE m.sensor_id = s.id
@@ -474,20 +464,36 @@ async def _load_dashboard_data(app: web.Application) -> dict:
     now = datetime.now(timezone.utc)
     sensors = []
     for row in sensor_rows:
-        sensor_id, ble_id, mac_address, location_name, sample_time, temperature, humidity, battery_raw = row
+        (
+            sensor_id, ble_id, mac_address, source_brand, source_provider,
+            source_network, stale_after_minutes, location_name, sample_time,
+            temperature, humidity, battery_raw,
+        ) = row
         sample_time_utc = sample_time
         sample_time_local = _local_time(sample_time)
-        age_label, state = _relative_age(sample_time_utc.replace(tzinfo=timezone.utc) if sample_time_utc and sample_time_utc.tzinfo is None else sample_time_utc, now)
+
+        source_label = " · ".join(
+            value for value in (source_provider, source_brand, source_network) if value
+        ) or "Non renseignée"
+        age_label, state = _relative_age(
+            sample_time_utc.replace(tzinfo=timezone.utc)
+            if sample_time_utc and sample_time_utc.tzinfo is None
+            else sample_time_utc,
+            now,
+            stale_after_minutes,
+        )
         sensors.append(
             {
                 "id": sensor_id,
                 "ble_id": ble_id,
                 "mac_address": mac_address,
+                "source_label": source_label,
+                "stale_after_minutes": stale_after_minutes,
                 "location_name": location_name or "Non assigné",
                 "temperature": f"{temperature:.1f}" if temperature is not None else "—",
-                "humidity": f"{humidity:.0f}" if humidity is not None else "—",
+                "humidity": f"{humidity:.1f}" if humidity is not None else "—",
                 "battery_raw": battery_raw,
-                "sample_time": sample_time_local.strftime("%d/%m/%Y %H:%M:%S") if sample_time_local else "—",
+                "sample_time": sample_time_local.strftime("%d/%m/%Y %H:%M:%S") if sample_time_local else "-",
                 "age_label": age_label,
                 "state": state,
             }
@@ -503,9 +509,7 @@ async def _load_dashboard_data(app: web.Application) -> dict:
             "latest_measurement": latest_local.strftime("%d/%m/%Y %H:%M:%S") if latest_local else "Aucune",
         },
         "sensors": sensors,
-        "stale_after_minutes": UI_STALE_AFTER_MINUTES,
     }
-
 
 async def _load_assignments_data(app: web.Application) -> dict:
     await _ensure_readonly_pool(app)
@@ -619,7 +623,6 @@ async def _load_assignments_data(app: web.Application) -> dict:
         "locations": [{"id": row[0], "name": row[1]} for row in location_rows],
     }
 
-
 async def assignments_page(request: web.Request) -> web.Response:
     template = request.app["templates"].get_template("assignments.html")
     try:
@@ -663,7 +666,6 @@ async def assignments_page(request: web.Request) -> web.Response:
         ),
     )
     return web.Response(text=html, content_type="text/html", status=status)
-
 
 async def save_assignment(request: web.Request) -> web.StreamResponse:
     try:
@@ -733,7 +735,6 @@ async def save_assignment(request: web.Request) -> web.StreamResponse:
         logger.exception("[UI] Failed to save sensor assignment.")
         raise web.HTTPFound(location="/assignments?error=database")
 
-
 async def dashboard(request: web.Request) -> web.Response:
     template = request.app["templates"].get_template("dashboard.html")
     try:
@@ -745,7 +746,6 @@ async def dashboard(request: web.Request) -> web.Response:
         data = {
             "summary": None,
             "sensors": [],
-            "stale_after_minutes": UI_STALE_AFTER_MINUTES,
         }
         error = request.app["db_error"] or "Impossible de charger les données du tableau de bord."
         status = 503
@@ -759,11 +759,9 @@ async def dashboard(request: web.Request) -> web.Response:
     )
     return web.Response(text=html, content_type="text/html", status=status)
 
-
 async def on_startup(app: web.Application) -> None:
     await _ensure_readonly_pool(app)
     await _ensure_assignment_pool(app)
-
 
 async def on_cleanup(app: web.Application) -> None:
     for pool_key, label in (("assignment_db_pool", "assignment"), ("db_pool", "read-only")):
@@ -771,7 +769,6 @@ async def on_cleanup(app: web.Application) -> None:
         if pool is not None and not pool.closed:
             await pool.close()
             logger.info("[UI] PostgreSQL %s pool closed.", label)
-
 
 def create_app(sensor_registry=None) -> web.Application:
     """Build the authenticated Web interface for monitoring and assignments."""
@@ -804,7 +801,6 @@ def create_app(sensor_registry=None) -> web.Application:
     app.on_cleanup.append(on_cleanup)
     return app
 
-
 async def _run_server(stop_event: asyncio.Event, port: int, sensor_registry=None) -> None:
     runner = web.AppRunner(create_app(sensor_registry=sensor_registry))
     try:
@@ -817,10 +813,7 @@ async def _run_server(stop_event: asyncio.Event, port: int, sensor_registry=None
         await runner.cleanup()
         logger.info("[UI] Web interface stopped.")
 
-
-async def supervise_interface(
-    stop_event: asyncio.Event, port: int = UI_PORT, sensor_registry=None
-) -> None:
+async def supervise_interface(stop_event: asyncio.Event, port: int = UI_PORT, sensor_registry=None) -> None:
     """Supervise the optional Web interface without taking down BLE collection."""
     while not stop_event.is_set():
         try:

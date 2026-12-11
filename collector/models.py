@@ -23,6 +23,7 @@ class Sensor:
     location: Location | None = None
     last_ble_received_monotonic: float = None
     history_cursor_timestamp: datetime = None
+    stale_after_minutes: int = None
     has_data_gap: bool = False
     history_catchup_completed: bool = False
 

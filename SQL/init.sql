@@ -29,6 +29,25 @@ CREATE TABLE public.sensors (
     mac_address VARCHAR(17) UNIQUE
 );
 
+-- 2.1 Sources and brands associated with sensors
+CREATE TABLE public.sensor_sources (
+    id SERIAL PRIMARY KEY,
+    sensor_id INT NOT NULL
+        REFERENCES public.sensors(id) ON DELETE CASCADE,
+    source_type TEXT NOT NULL
+        CHECK (source_type IN ('brand', 'provider', 'network')),
+    name TEXT NOT NULL,
+    stale_after_minutes INTEGER,
+        CHECK (stale_after_minutes IS NULL OR stale_after_minutes > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT uq_sensor_sources
+        UNIQUE (sensor_id, source_type, name)
+);
+
+CREATE INDEX idx_sensor_sources_sensor
+    ON public.sensor_sources (sensor_id);
+
 -- 3. Temporal sensor assignments
 CREATE TABLE public.sensor_assignments (
     id SERIAL PRIMARY KEY,

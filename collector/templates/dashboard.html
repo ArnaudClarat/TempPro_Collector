@@ -83,6 +83,7 @@
                   <tr>
                     <th>Emplacement</th>
                     <th>Capteur</th>
+                    <th>Source</th>
                     <th>Température</th>
                     <th>Humidité</th>
                     <th>Batterie brute</th>
@@ -98,6 +99,16 @@
                         <span class="sensor-id">{{ sensor.ble_id }}</span>
                         {% if sensor.mac_address %}<small class="cell-subtext">{{ sensor.mac_address }}</small>{% endif %}
                       </td>
+                      <td>
+                        <span>{{ sensor.source_label }}</span>
+                        <small class="cell-subtext">
+                          {% if sensor.stale_after_minutes is not none %}
+                            Seuil : {{ sensor.stale_after_minutes }} min
+                          {% else %}
+                            Seuil non défini
+                          {% endif %}
+                        </small>
+                      </td>
                       <td><strong class="reading reading-temperature">{{ sensor.temperature }}{% if sensor.temperature != "—" %}<span> °C</span>{% endif %}</strong></td>
                       <td><strong class="reading">{{ sensor.humidity }}{% if sensor.humidity != "—" %}<span> %</span>{% endif %}</strong></td>
                       <td>{% if sensor.battery_raw is not none %}<span class="raw-value">{{ sensor.battery_raw }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
@@ -111,7 +122,11 @@
                         {% elif sensor.state == "stale" %}
                           <span class="status-pill status-stale"><span></span> Ancienne</span>
                         {% else %}
-                          <span class="status-pill status-unknown"><span></span> Aucune donnée</span>
+                          {% if sensor.sample_time != "-" %}
+                            <span class="status-pill status-unknown"><span></span> Seuil non défini</span>
+                          {% else %}
+                            <span class="status-pill status-unknown"><span></span> Aucune donnée</span>
+                          {% endif %}
                         {% endif %}
                       </td>
                     </tr>
@@ -119,7 +134,7 @@
                 </tbody>
               </table>
             </div>
-            <p class="table-footnote">Une mesure est considérée récente si elle date de moins de {{ data.stale_after_minutes }} minutes. La valeur de batterie reste brute, sans conversion en pourcentage.</p>
+            <p class="table-footnote">Le seuil de fraîcheur est adapté à la source de chaque capteur. La valeur de batterie reste brute, sans conversion en pourcentage.</p>
           {% else %}
             <div class="empty-state">
               <span class="empty-icon">∿</span>

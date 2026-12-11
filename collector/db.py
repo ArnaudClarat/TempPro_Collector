@@ -139,9 +139,7 @@ class Database:
 
         return row[0] if row else None
 
-    async def insert_weather_measures(
-        self, sensor_id: int, measures: List[tuple]
-    ) -> int:
+    async def insert_weather_measures(self, sensor_id: int, measures: List[tuple]) -> int:
         """Upsert provider observations without touching the BLE ingestion queue.
 
         Each row contains (UTC-naive timestamp, temperature, humidity,
@@ -242,9 +240,7 @@ class Database:
             logging.info(f"[DATABASE ERROR] Critical sensor hardware registration sequence aborted: {e}")
             raise e
 
-    async def assign_sensor_location(
-        self, sensor_id: int, location: Location, effective_at: datetime
-    ) -> Location:
+    async def assign_sensor_location(self, sensor_id: int, location: Location, effective_at: datetime) -> Location:
         """Assign a sensor while preserving the complete temporal history."""
         if EXECUTION_MODE in ("OFFLINE_SIMULATION", "MOCK_INSERT"):
             if location.db_id is None:
@@ -274,7 +270,22 @@ class Database:
             # Simulated environment fallback: bypass structural SQL query execution
             return []
 
-        query = "SELECT s.ble_id, s.mac_address, MAX(m.time) FROM measures as m LEFT JOIN sensors as s ON m.sensor_id = s.id GROUP BY s.ble_id, s.mac_address;"
+        query = """
+            SELECT
+                s.id,
+                s.ble_id,
+                s.mac_address,
+                MAX(m.time) AS last_time,
+                source.stale_after_minutes
+            FROM public.measures AS m
+            JOIN public.sensors AS s ON m.sensor_id = s.id
+            LEFT JOIN LATERAL (
+                SELECT MIN(stale_after_minutes) AS stale_after_minutes
+                FROM public.sensor_sources
+                WHERE sensor_id = s.id AND stale_after_minutes > 0
+            ) AS source ON TRUE
+            GROUP BY s.id, s.ble_id, s.mac_address, source.stale_after_minutes;
+        """
         timestamps = []
 
         try:
@@ -282,18 +293,19 @@ class Database:
                 async with conn.cursor() as cur:
                     await cur.execute(query)
                     rows = await cur.fetchall()
-                    for ble_id, mac_address, last_time in rows:
+                    for db_id, ble_id, mac_address, last_time, stale_after_minutes in rows:
                         if last_time:
-                            # Enforce explicit UTC timezone alignment on native datetimes
+                            # Keep the exact freshness threshold shared with the dashboard.
                             timestamps.append(Sensor(
-                                db_id=None,
+                                db_id=db_id,
                                 ble_id=ble_id,
                                 mac_address=mac_address,
                                 location=None,
                                 history_cursor_timestamp=last_time.replace(tzinfo=timezone.utc) if last_time.tzinfo is None else last_time,
+                                stale_after_minutes=stale_after_minutes,
                                 has_data_gap=False,
                                 history_catchup_completed=False
-                            )) 
+                            ))
         except Exception as e:
             logging.error(f"[DATABASE] Failed to fetch per-sensor historical boundaries: {e}")
 

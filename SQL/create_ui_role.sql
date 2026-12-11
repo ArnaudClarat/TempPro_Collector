@@ -9,6 +9,7 @@ GRANT SELECT ON TABLE
     public.sensors,
     public.locations,
     public.sensor_assignments,
+    public.sensor_sources,
     public.measures
 TO tempro_ui;
 
