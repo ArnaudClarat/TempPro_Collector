@@ -2,7 +2,7 @@ import os, time, asyncio, logging
 from typing import List, Optional
 from psycopg_pool import AsyncConnectionPool
 from psycopg import AsyncConnection, Error
-from datetime import timezone, datetime
+from datetime import timezone, datetime, timedelta
 
 from config import EXECUTION_MODE, DB_CHUNK_SIZE, DB_INSERT_INTERVAL_SECONDS
 from models import Measure, Sensor, Location
@@ -82,12 +82,25 @@ class Database:
                 logging.warning(f"[DATABASE] Integrity violation: Measure at {m.time} lacks any valid sensor reference.")
                 raise ValueError(f"Measure at {m.time} has no associated sensor ID.")
 
+            measure_time = m.time
+            if measure_time.tzinfo is not None and measure_time.utcoffset() is not None:
+                measure_time = measure_time.astimezone(timezone.utc).replace(tzinfo=None)
+
+            received_at = m.received_at
+            if received_at is not None:
+                if received_at.tzinfo is None or received_at.utcoffset() is None:
+                    received_at = received_at.replace(tzinfo=timezone.utc)
+                else:
+                    received_at = received_at.astimezone(timezone.utc)
+
             bindings_matrix.append((
-                m.time,
+                measure_time,
+                received_at,
                 sensor_id,
                 m.temperature,
                 m.humidity,
-                m.battery_raw
+                m.battery_raw,
+                m,
             ))
 
         # Routing logic for simulation and offline modes
@@ -96,7 +109,7 @@ class Database:
                 chunk = bindings_matrix[i:i + DB_CHUNK_SIZE]
                 samples = [
                     f"('{t.strftime('%Y-%m-%d %H:%M:%S')}', {s}, {temp}, {hum}, {bat})"
-                    for t, s, temp, hum, bat in chunk[:3]
+                    for t, _received_at, s, temp, hum, bat, _measure in chunk[:3]
                 ]
                 preview = ", ".join(samples) + (f", ... (+ {len(chunk) - 3} rows)" if len(chunk) > 3 else "")
                 logging.info(f"[DB MOCK] Simulated chunk {i // DB_CHUNK_SIZE + 1} ({len(chunk)} rows) preview: {preview}")
@@ -105,19 +118,88 @@ class Database:
             return
 
         query = """
-            INSERT INTO measures (time, sensor_id, temperature, humidity, battery_raw)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO measures (
+                time, received_at, sensor_id, temperature, humidity, battery_raw
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (time, sensor_id) DO NOTHING;
         """
 
-        # Asynchronous batch flush optimized for psycopg3 pipelining
+        live_query = query.replace(
+            "ON CONFLICT (time, sensor_id) DO NOTHING;",
+            "ON CONFLICT (time, sensor_id) DO NOTHING RETURNING id;",
+        )
+
+        # Keep historical/weather-style rows idempotent, but never silently discard
+        # a distinct live packet if its whole-second timestamp collides with a row
+        # already present (for example, a GATT history observation at that second).
         try:
             async with self.pool.connection() as conn:
                 async with conn.cursor() as cur:
                     for i in range(0, len(bindings_matrix), DB_CHUNK_SIZE):
-                        await cur.executemany(query, bindings_matrix[i:i + DB_CHUNK_SIZE])
+                        chunk = bindings_matrix[i:i + DB_CHUNK_SIZE]
+                        historical_rows = [
+                            row[:6] for row in chunk if row[1] is None
+                        ]
+                        live_rows = [row for row in chunk if row[1] is not None]
+
+                        if historical_rows:
+                            await cur.executemany(query, historical_rows)
+
+                        for row in live_rows:
+                            measure_time, received_at, sensor_id, temperature, humidity, battery_raw, measure = row
+                            original_time = measure_time
+                            while True:
+                                await cur.execute(
+                                    live_query,
+                                    (
+                                        measure_time,
+                                        received_at,
+                                        sensor_id,
+                                        temperature,
+                                        humidity,
+                                        battery_raw,
+                                    ),
+                                )
+                                inserted = await cur.fetchone()
+                                if inserted is not None:
+                                    break
+
+                                measure_time += timedelta(seconds=1)
+                                measure.time = measure_time
+
+                            if measure_time != original_time:
+                                logging.warning(
+                                    "[DATABASE] Adjusted live packet timestamp for sensor %s from %s to %s to preserve the packet after a uniqueness collision.",
+                                    sensor_id,
+                                    original_time,
+                                    measure_time,
+                                )
+
                         if i + DB_CHUNK_SIZE < len(bindings_matrix):
                             await asyncio.sleep(DB_INSERT_INTERVAL_SECONDS)
+            # Advance each in-memory historical cursor only after its rows commit.
+            for measure in buffer:
+                sensor = measure.sensor
+                if sensor is None:
+                    continue
+                measure_time = measure.time
+                if measure_time.tzinfo is None or measure_time.utcoffset() is None:
+                    measure_time = measure_time.replace(tzinfo=timezone.utc)
+                else:
+                    measure_time = measure_time.astimezone(timezone.utc)
+
+                if (
+                    sensor.history_cursor_timestamp is None
+                    or measure_time > sensor.history_cursor_timestamp
+                ):
+                    sensor.history_cursor_timestamp = measure_time
+                if (
+                    sensor.last_measurement_time is None
+                    or measure_time > sensor.last_measurement_time
+                ):
+                    sensor.last_measurement_time = measure_time
+
             logging.info(f"[DATABASE] Successfully flushed batch of {len(buffer)} measures to measures.")
 
         except Exception as e:
@@ -276,15 +358,10 @@ class Database:
                 s.ble_id,
                 s.mac_address,
                 MAX(m.time) AS last_time,
-                source.stale_after_minutes
+                MAX(m.received_at) AS last_received_at
             FROM public.measures AS m
             JOIN public.sensors AS s ON m.sensor_id = s.id
-            LEFT JOIN LATERAL (
-                SELECT MIN(stale_after_minutes) AS stale_after_minutes
-                FROM public.sensor_sources
-                WHERE sensor_id = s.id AND stale_after_minutes > 0
-            ) AS source ON TRUE
-            GROUP BY s.id, s.ble_id, s.mac_address, source.stale_after_minutes;
+            GROUP BY s.id, s.ble_id, s.mac_address;
         """
         timestamps = []
 
@@ -293,18 +370,28 @@ class Database:
                 async with conn.cursor() as cur:
                     await cur.execute(query)
                     rows = await cur.fetchall()
-                    for db_id, ble_id, mac_address, last_time, stale_after_minutes in rows:
+                    for db_id, ble_id, mac_address, last_time, last_received_at in rows:
                         if last_time:
-                            # Keep the exact freshness threshold shared with the dashboard.
+                            last_time_utc = (
+                                last_time.replace(tzinfo=timezone.utc)
+                                if last_time.tzinfo is None
+                                else last_time.astimezone(timezone.utc)
+                            )
+                            received_at_utc = None
+                            if last_received_at is not None:
+                                received_at_utc = (
+                                    last_received_at.replace(tzinfo=timezone.utc)
+                                    if last_received_at.tzinfo is None
+                                    else last_received_at.astimezone(timezone.utc)
+                                )
                             timestamps.append(Sensor(
                                 db_id=db_id,
                                 ble_id=ble_id,
                                 mac_address=mac_address,
                                 location=None,
-                                history_cursor_timestamp=last_time.replace(tzinfo=timezone.utc) if last_time.tzinfo is None else last_time,
-                                stale_after_minutes=stale_after_minutes,
-                                has_data_gap=False,
-                                history_catchup_completed=False
+                                history_cursor_timestamp=last_time_utc,
+                                last_measurement_time=last_time_utc,
+                                last_ble_received_at=received_at_utc,
                             ))
         except Exception as e:
             logging.error(f"[DATABASE] Failed to fetch per-sensor historical boundaries: {e}")

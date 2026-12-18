@@ -158,9 +158,11 @@ Generate the Web password hash from inside the collector container with:
 docker exec -it temppro-collector python -c "from getpass import getpass; from argon2 import PasswordHasher; print(PasswordHasher().hash(getpass('Dashboard password: ')))"
 ```
 
-Store the printed hash in `.env` as a single-quoted `UI_PASSWORD_HASH='...'` value. Assignment changes are effective from the next UTC minute boundary, matching the start-of-minute convention used by measurement buckets. The collector refreshes its in-memory sensor mapping at that boundary, including pending refreshes restored after a restart. Existing measurement rows are not rewritten.
+Store the printed hash in `.env` as a single-quoted `UI_PASSWORD_HASH='...'` value. Assignment changes are effective from the next UTC minute boundary. The collector refreshes its in-memory sensor mapping at that boundary, including pending refreshes restored after a restart. Existing measurement rows are not rewritten.
 
 ## Data Format
+
+Each accepted live ThermoPro BLE advertisement is stored as its own row. `measures.time` is a UTC timestamp without timezone information and has whole-second precision; if multiple packets from the same sensor arrive in one second, later packets receive successive logical seconds to keep `(sensor_id, time)` unique. `measures.received_at` preserves the actual UTC reception instant at full timestamp precision. New historical, weather and CSV-imported observations leave it NULL. Legacy rows also remain NULL because their original reception instant cannot be reconstructed; at startup, the Watchdog falls back to their measurement time as an approximate baseline until a live packet arrives.
 
 Each measurement contains:
 

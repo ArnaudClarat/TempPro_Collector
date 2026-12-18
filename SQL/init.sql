@@ -84,6 +84,7 @@ CREATE TABLE public.measures (
     sensor_id INT NOT NULL
         REFERENCES public.sensors(id) ON DELETE CASCADE,
     time TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    received_at TIMESTAMPTZ,
     temperature REAL NOT NULL,
     humidity DOUBLE PRECISION NOT NULL,
     precipitation DOUBLE PRECISION,
@@ -98,7 +99,10 @@ CREATE TABLE public.measures (
 -- Convention: measures.time always contains a UTC timestamp,
 -- stored without timezone information.
 COMMENT ON COLUMN public.measures.time IS
-    'UTC timestamp stored without timezone information.';
+    'UTC timestamp stored without timezone information. Live BLE values use whole-second unique timestamps per sensor.';
+
+COMMENT ON COLUMN public.measures.received_at IS
+    'Exact UTC reception timestamp for live BLE packets. NULL for legacy, historical, weather and imported observations.';
 
 COMMENT ON COLUMN public.measures.precipitation IS
     'Hourly accumulated precipitation in millimeters (mm).';
@@ -116,3 +120,7 @@ SELECT create_hypertable(
     chunk_time_interval => INTERVAL '7 days',
     create_default_indexes => TRUE
 );
+
+CREATE INDEX idx_measures_sensor_received_at_desc
+    ON public.measures (sensor_id, received_at DESC)
+    WHERE received_at IS NOT NULL;

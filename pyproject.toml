@@ -11,5 +11,5 @@ dependencies = [
   "psycopg[binary]>=3.1",
   "python-dotenv>=1.0.0",
   "tzdata",
-  "pytp357s @ git+https://github.com/ArnaudClarat/pytp357s.git@695764263442e4f1b19c6a68f09282998bcb28cd",
+  "pytp357s @ git+https://github.com/ArnaudClarat/pytp357s.git@240918aa97f75f5256041a4130057b07e95a4506",
 ]

@@ -62,8 +62,7 @@ class SensorRegistry:
                             ble_id=ble_id,
                             mac_address=mac_address,
                             location=Location(db_id=location_id, name=location_name) if location_id is not None else None,
-                            last_ble_received_monotonic=None,
-                            history_catchup_completed=False
+                            last_ble_received_monotonic=None
                         ))
 
                     logging.info(f"[MAPPING] Successfully cached {len(self._mapping_cache)} active sensors.")
@@ -73,6 +72,10 @@ class SensorRegistry:
             logging.error(f"[MAPPING ERROR] Failed to load schema mapping from database: {e}")
             raise e
         return self._mapping_cache
+
+    def get_cached_sensor(self, ble_id: str) -> Sensor | None:
+        """Return an already loaded sensor without awaiting from a BLE callback."""
+        return next((sensor for sensor in self._mapping_cache if sensor.ble_id == ble_id), None)
 
     async def get_sensor(self, ble_id: str, mac_address: str | None = None) -> Sensor:
         """
@@ -96,7 +99,6 @@ class SensorRegistry:
                     db_id = await self.db.insert_sensor(sensor)
 
                     sensor.db_id = db_id
-                    sensor.history_catchup_completed = True
                     mapping_data.append(sensor)
 
                     logging.warning(f"[MAPPING] Sensor {ble_id} registered with internal database ID: {db_id}")
@@ -233,11 +235,3 @@ class SensorRegistry:
         """
         async with self._lock_mapping:
             return self._mapping_cache.copy()
-
-    async def get_up_sensors(self) -> List[Sensor]:
-        """
-        Returns a safe shallow copy of the sensors who didn't finished their history catchup.
-        Prevents concurrent modification exceptions during asynchronous loops iterations.
-        """
-        async with self._lock_mapping:
-            return [s for s in self._mapping_cache if not s.history_catchup_completed]

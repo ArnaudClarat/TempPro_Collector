@@ -27,6 +27,7 @@ migration.sql
 # Other
 temp.*
 test.*
+tests/*
 *.txt
 !requirements.txt
 *.zip

@@ -14,7 +14,6 @@ from decoder import MeasureParser
 from db import Database
 from mapping import SensorRegistry
 from watchdog import Watchdog
-from buckets import BucketsManager
 from interface import supervise_interface
 from weather import IRMCollector, AgrometCollector
 
@@ -30,7 +29,6 @@ database = Database()
 sensor_registry = SensorRegistry(database)
 measure_parser = MeasureParser(sensor_registry)
 watchdog = Watchdog(database, sensor_registry)
-buckets_manager = BucketsManager()
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -70,6 +68,8 @@ class BleScanner:
             # Robust ID extraction: use MAC address suffix if name split fails
             ble_id = device.name.split("(")[-1].replace(")", "")
             mac_address = device.address[-17:]
+
+            watchdog.record_live_packet(ble_id, arrival_time, arrival_monotonic)
 
             if EXECUTION_MODE == "OFFLINE_SIMULATION":
                 # Direct streaming to stdout for standalone local validation
@@ -146,11 +146,8 @@ async def main():
             await sensor_registry.load_mapping()
             await sensor_registry.schedule_pending_mapping_refreshes()
 
-            measure_parser.buckets_manager = buckets_manager
             measure_parser.database_queue = database.db_queue
             watchdog.database_queue = database.db_queue
-            measure_parser.buckets_manager.database_queue = database.db_queue
-            watchdog.sensors_behind = measure_parser.buckets_manager.sensors_behind
     
             # Concurrently fire pipeline background processing threads
             db_worker_task = asyncio.create_task(database.db_worker())
