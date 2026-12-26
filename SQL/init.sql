@@ -90,6 +90,21 @@ CREATE TABLE public.measures (
     precipitation DOUBLE PRECISION,
     solar_radiation DOUBLE PRECISION,
     wind_speed DOUBLE PRECISION,
+    wind_direction DOUBLE PRECISION,
+    wind_speed_10m DOUBLE PRECISION,
+    wind_speed_30m DOUBLE PRECISION,
+    wind_gust_speed DOUBLE PRECISION,
+    atmospheric_pressure DOUBLE PRECISION,
+    sun_duration_minutes DOUBLE PRECISION,
+    solar_direct_radiation DOUBLE PRECISION,
+    grass_temperature DOUBLE PRECISION,
+    bare_soil_temperature DOUBLE PRECISION,
+    soil_temperature_5cm DOUBLE PRECISION,
+    soil_temperature_10cm DOUBLE PRECISION,
+    soil_temperature_20cm DOUBLE PRECISION,
+    soil_temperature_50cm DOUBLE PRECISION,
+    provider_quality_flags JSONB,
+    weather_enrichment_version SMALLINT,
     battery_raw INT,
 
     PRIMARY KEY (id, time),
@@ -105,13 +120,44 @@ COMMENT ON COLUMN public.measures.received_at IS
     'Exact UTC reception timestamp for live BLE packets. NULL for legacy, historical, weather and imported observations.';
 
 COMMENT ON COLUMN public.measures.precipitation IS
-    'Hourly accumulated precipitation in millimeters (mm).';
+    'Accumulated precipitation in mm over the provider interval (IRM 10 min; Agromet hourly).';
 
 COMMENT ON COLUMN public.measures.solar_radiation IS
-    'Hourly solar radiation value in W/m².';
+    'Mean global horizontal solar irradiance in W/m² (10-min IRM or hourly Agromet interval).';
 
 COMMENT ON COLUMN public.measures.wind_speed IS
-    'Wind speed at 2m in meters per second (m/s).';
+    'Wind speed at 2 m in m/s (Agromet). IRM wind at 10 m is stored separately.';
+
+COMMENT ON COLUMN public.measures.wind_direction IS
+    'Mean wind direction in degrees clockwise from north (IRM 10-minute interval).';
+COMMENT ON COLUMN public.measures.wind_speed_10m IS
+    'Mean wind speed at 10 m in m/s (IRM 10-minute interval).';
+COMMENT ON COLUMN public.measures.wind_speed_30m IS
+    'Mean wind speed at 30 m in m/s (IRM 10-minute interval; may be unavailable).';
+COMMENT ON COLUMN public.measures.wind_gust_speed IS
+    'Maximum 3-second wind gust in m/s during the IRM 10-minute interval.';
+COMMENT ON COLUMN public.measures.atmospheric_pressure IS
+    'Atmospheric pressure at station altitude in hPa (IRM; not sea-level pressure).';
+COMMENT ON COLUMN public.measures.sun_duration_minutes IS
+    'Sunshine duration in minutes during the preceding IRM 10-minute interval.';
+COMMENT ON COLUMN public.measures.solar_direct_radiation IS
+    'Mean direct solar irradiance on a surface perpendicular to the sun, W/m².';
+COMMENT ON COLUMN public.measures.grass_temperature IS
+    'Mean grass temperature measured by PT100, °C (IRM).';
+COMMENT ON COLUMN public.measures.bare_soil_temperature IS
+    'Mean temperature measured on bare ground, °C (IRM).';
+COMMENT ON COLUMN public.measures.soil_temperature_5cm IS
+    'Mean soil temperature at 5 cm depth, °C (IRM).';
+COMMENT ON COLUMN public.measures.soil_temperature_10cm IS
+    'Mean soil temperature at 10 cm depth, °C (IRM).';
+COMMENT ON COLUMN public.measures.soil_temperature_20cm IS
+    'Mean soil temperature at 20 cm depth, °C (IRM).';
+COMMENT ON COLUMN public.measures.soil_temperature_50cm IS
+    'Mean soil temperature at 50 cm depth, °C (IRM).';
+COMMENT ON COLUMN public.measures.provider_quality_flags IS
+    'Provider-supplied quality metadata, including IRM qc_flags when available.';
+COMMENT ON COLUMN public.measures.weather_enrichment_version IS
+    'Weather-history marker; 1 means provider data for this timestamp was checked.';
 
 -- 5. TimescaleDB hypertable
 SELECT create_hypertable(

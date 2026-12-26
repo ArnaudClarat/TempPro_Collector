@@ -5,6 +5,7 @@ normalized to naive UTC because measures.time is TIMESTAMP WITHOUT TIME ZONE.
 """
 
 import asyncio
+import json
 import logging
 import math
 from abc import ABC, abstractmethod
@@ -45,6 +46,7 @@ class WeatherCollector(ABC):
         refresh_days: int,
         request_timeout_seconds: int,
         overlap_minutes: int = 60,
+        enrich_history: bool = False,
     ) -> None:
         self.database = database
         self.source_name = source_name
@@ -54,13 +56,14 @@ class WeatherCollector(ABC):
         self.refresh_days = refresh_days
         self.request_timeout_seconds = request_timeout_seconds
         self.overlap_minutes = overlap_minutes
+        self.enrich_history = enrich_history
 
     @property
     def request_headers(self) -> dict[str, str]:
         return {"Accept": "application/json"}
 
     async def run(self) -> None:
-        """Backfill once, then re-read a rolling window and fill any older gap."""
+        """Enrich opted-in history in bounded batches, then refresh recent observations."""
         timeout = aiohttp.ClientTimeout(total=self.request_timeout_seconds)
         initial_fetch_pending = True
 
@@ -82,8 +85,30 @@ class WeatherCollector(ABC):
                 try:
                     end = datetime.now(timezone.utc)
                     latest = await self.database.get_latest_measure_time(self.sensor_id)
+                    first_unenriched = (
+                        await self.database.get_first_unenriched_weather_time(self.sensor_id)
+                        if self.enrich_history
+                        else None
+                    )
+                    history_batch = first_unenriched is not None
 
-                    if latest is not None:
+                    if first_unenriched is not None:
+                        if first_unenriched.tzinfo is None:
+                            first_unenriched = first_unenriched.replace(tzinfo=timezone.utc)
+                        else:
+                            first_unenriched = first_unenriched.astimezone(timezone.utc)
+                        start = first_unenriched - timedelta(minutes=self.overlap_minutes)
+                        end = min(
+                            end,
+                            start + getattr(self, "MAX_REQUEST_WINDOW", timedelta(days=7)),
+                        )
+                        logger.info(
+                            "[%s] Enriching historic rows for sensor %s from %s UTC.",
+                            self.source_name,
+                            self.sensor_id,
+                            start.isoformat(),
+                        )
+                    elif latest is not None:
                         if latest.tzinfo is None:
                             latest = latest.replace(tzinfo=timezone.utc)
                         else:
@@ -104,6 +129,11 @@ class WeatherCollector(ABC):
                     stored = await self.database.insert_weather_measures(
                         self.sensor_id, measures
                     )
+                    marked = 0
+                    if self.enrich_history:
+                        marked = await self.database.mark_weather_range_enriched(
+                            self.sensor_id, start, end
+                        )
                     # If a new virtual sensor has no data yet, keep trying the full
                     # initial window until the provider returns at least one measure.
                     if latest is not None or stored:
@@ -111,14 +141,21 @@ class WeatherCollector(ABC):
 
                     logger.info(
                         "[%s] Sensor %s: received %s observation(s), "
-                        "inserted/refreshed %s measure(s), range %s to %s UTC.",
+                        "upserted %s measure(s), marked %s existing row(s), "
+                        "range %s to %s UTC.",
                         self.source_name,
                         self.sensor_id,
                         len(measures),
                         stored,
+                        marked,
                         start.isoformat(),
                         end.isoformat(),
                     )
+
+                    # A successful historical batch is committed and marked. Move
+                    # straight to the next batch; failures retry the same unmarked range.
+                    if history_batch and marked:
+                        continue
 
                 except asyncio.CancelledError:
                     raise
@@ -137,8 +174,8 @@ class WeatherCollector(ABC):
         session: aiohttp.ClientSession,
         start: datetime,
         end: datetime,
-    ) -> list[tuple]:
-        """Return DB-ready rows: time, temperature, humidity, rain, solar, wind."""
+    ) -> list[dict[str, Any]]:
+        """Return database-ready observation dictionaries."""
         raise NotImplementedError
 
     @staticmethod
@@ -178,28 +215,78 @@ class WeatherCollector(ABC):
         precipitation: Any = None,
         solar_radiation: Any = None,
         wind_speed: Any = None,
-    ) -> tuple | None:
-        """Build a DB row; temperature and humidity are mandatory in the schema."""
+        **optional_values: Any,
+    ) -> dict[str, Any] | None:
+        """Build a normalized weather observation with optional provider metrics."""
         temperature_value = cls.parse_number(temperature)
         humidity_value = cls.parse_number(humidity)
         if temperature_value is None or humidity_value is None:
             return None
 
-        return (
-            cls.parse_timestamp(timestamp),
-            temperature_value,
-            humidity_value,
-            cls.parse_number(precipitation),
-            cls.parse_number(solar_radiation),
-            cls.parse_number(wind_speed),
-        )
+        measure: dict[str, Any] = {
+            "time": cls.parse_timestamp(timestamp),
+            "temperature": temperature_value,
+            "humidity": humidity_value,
+            "precipitation": cls.parse_number(precipitation),
+            "solar_radiation": cls.parse_number(solar_radiation),
+            "wind_speed": cls.parse_number(wind_speed),
+        }
+        for metric in (
+            "wind_direction",
+            "wind_speed_10m",
+            "wind_speed_30m",
+            "wind_gust_speed",
+            "atmospheric_pressure",
+            "sun_duration_minutes",
+            "solar_direct_radiation",
+            "grass_temperature",
+            "bare_soil_temperature",
+            "soil_temperature_5cm",
+            "soil_temperature_10cm",
+            "soil_temperature_20cm",
+            "soil_temperature_50cm",
+        ):
+            measure[metric] = cls.parse_number(optional_values.get(metric))
+
+        quality_flags = optional_values.get("provider_quality_flags")
+        if isinstance(quality_flags, str) and quality_flags.strip():
+            try:
+                quality_flags = json.loads(quality_flags)
+            except json.JSONDecodeError:
+                # Preserve an opaque provider value as a JSON string.
+                pass
+        measure["provider_quality_flags"] = quality_flags
+        return measure
 
 
 class IRMCollector(WeatherCollector):
     """IRM WFS adapter for the Ernage automatic weather station."""
 
     API_URL = "https://opendata.meteo.be/service/ows"
-    MAX_REQUEST_WINDOW = timedelta(days=3)
+    # Seven days contain at most 1,008 ten-minute observations, below WFS_LIMIT.
+    MAX_REQUEST_WINDOW = timedelta(days=7)
+    WFS_LIMIT = 1500
+    PROPERTY_FIELDS = (
+        "timestamp",
+        "precip_quantity",
+        "temp_dry_shelter_avg",
+        "temp_grass_pt100_avg",
+        "temp_soil_avg",
+        "temp_soil_avg_5cm",
+        "temp_soil_avg_10cm",
+        "temp_soil_avg_20cm",
+        "temp_soil_avg_50cm",
+        "wind_speed_10m",
+        "wind_speed_avg_30m",
+        "wind_direction",
+        "wind_gusts_speed",
+        "humidity_rel_shelter_avg",
+        "pressure",
+        "sun_duration",
+        "short_wave_from_sky_avg",
+        "sun_int_avg",
+        "qc_flags",
+    )
 
     def __init__(self, database) -> None:
         super().__init__(
@@ -211,6 +298,7 @@ class IRMCollector(WeatherCollector):
             refresh_days=IRM_REFRESH_DAYS,
             request_timeout_seconds=IRM_REQUEST_TIMEOUT_SECONDS,
             overlap_minutes=20,
+            enrich_history=True,
         )
         self.station_code = IRM_STATION_CODE
 
@@ -219,9 +307,9 @@ class IRMCollector(WeatherCollector):
         session: aiohttp.ClientSession,
         start: datetime,
         end: datetime,
-    ) -> list[tuple]:
+    ) -> list[dict[str, Any]]:
         cursor = start
-        by_timestamp: dict[datetime, tuple] = {}
+        by_timestamp: dict[datetime, dict[str, Any]] = {}
         skipped = 0
 
         while cursor < end:
@@ -232,14 +320,13 @@ class IRMCollector(WeatherCollector):
                 "request": "GetFeature",
                 "typeNames": "aws:aws_10min",
                 "outputFormat": "json",
-                "propertyName": (
-                    "timestamp,temp_dry_shelter_avg,humidity_rel_shelter_avg"
-                ),
+                "propertyName": ",".join(self.PROPERTY_FIELDS),
                 "cql_filter": (
                     f"timestamp BETWEEN '{cursor.strftime('%Y-%m-%dT%H:%M:%S')}' "
                     f"AND '{window_end.strftime('%Y-%m-%dT%H:%M:%S')}' "
                     f"AND code = {self.station_code}"
                 ),
+                "count": self.WFS_LIMIT,
             }
 
             async with session.get(self.API_URL, params=params) as response:
@@ -260,13 +347,31 @@ class IRMCollector(WeatherCollector):
                     properties.get("timestamp"),
                     properties.get("temp_dry_shelter_avg"),
                     properties.get("humidity_rel_shelter_avg"),
+                    precipitation=properties.get("precip_quantity"),
+                    # IRM reports global horizontal irradiance, not hourly energy.
+                    solar_radiation=properties.get("short_wave_from_sky_avg"),
+                    wind_direction=properties.get("wind_direction"),
+                    wind_speed_10m=properties.get("wind_speed_10m"),
+                    wind_speed_30m=properties.get("wind_speed_avg_30m"),
+                    wind_gust_speed=properties.get("wind_gusts_speed"),
+                    atmospheric_pressure=properties.get("pressure"),
+                    sun_duration_minutes=properties.get("sun_duration"),
+                    solar_direct_radiation=properties.get("sun_int_avg"),
+                    grass_temperature=properties.get("temp_grass_pt100_avg"),
+                    bare_soil_temperature=properties.get("temp_soil_avg"),
+                    soil_temperature_5cm=properties.get("temp_soil_avg_5cm"),
+                    soil_temperature_10cm=properties.get("temp_soil_avg_10cm"),
+                    soil_temperature_20cm=properties.get("temp_soil_avg_20cm"),
+                    soil_temperature_50cm=properties.get("temp_soil_avg_50cm"),
+                    provider_quality_flags=properties.get("qc_flags"),
                 )
                 if row is None:
                     skipped += 1
                     continue
-                by_timestamp[row[0]] = row
+                by_timestamp[row["time"]] = row
 
             cursor = window_end
+            await asyncio.sleep(0.1)
 
         if skipped:
             logger.warning("[IRM] Skipped %s incomplete observation(s).", skipped)
@@ -310,7 +415,7 @@ class AgrometCollector(WeatherCollector):
         session: aiohttp.ClientSession,
         start: datetime,
         end: datetime,
-    ) -> list[tuple]:
+    ) -> list[dict[str, Any]]:
         url = (
             f"{self.API_URL}/{self.API_SENSORS}/{self.sensor_id}/"
             f"{start.date().isoformat()}/{end.date().isoformat()}/"
@@ -341,7 +446,7 @@ class AgrometCollector(WeatherCollector):
                 f"Unrecognized Agromet response structure: {top_level}"
             )
 
-        by_timestamp: dict[datetime, tuple] = {}
+        by_timestamp: dict[datetime, dict[str, Any]] = {}
         skipped = 0
         for record in records:
             if not isinstance(record, dict):
@@ -367,7 +472,7 @@ class AgrometCollector(WeatherCollector):
             if row is None:
                 skipped += 1
                 continue
-            by_timestamp[row[0]] = row
+            by_timestamp[row["time"]] = row
 
         if skipped:
             logger.warning(

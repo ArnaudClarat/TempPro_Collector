@@ -2,6 +2,7 @@ import os, time, asyncio, logging
 from typing import List, Optional
 from psycopg_pool import AsyncConnectionPool
 from psycopg import AsyncConnection, Error
+from psycopg.types.json import Jsonb
 from datetime import timezone, datetime, timedelta
 
 from config import EXECUTION_MODE, DB_CHUNK_SIZE, DB_INSERT_INTERVAL_SECONDS
@@ -221,12 +222,55 @@ class Database:
 
         return row[0] if row else None
 
-    async def insert_weather_measures(self, sensor_id: int, measures: List[tuple]) -> int:
-        """Upsert provider observations without touching the BLE ingestion queue.
+    async def get_first_unenriched_weather_time(self, sensor_id: int) -> Optional[datetime]:
+        """Return the earliest stored observation not yet checked for full weather fields."""
+        if self.pool is None:
+            raise RuntimeError("Database pool is not initialized for weather collection.")
 
-        Each row contains (UTC-naive timestamp, temperature, humidity,
-        precipitation, solar_radiation, wind_speed).
-        """
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT MIN(time)
+                    FROM public.measures
+                    WHERE sensor_id = %s
+                      AND weather_enrichment_version IS DISTINCT FROM 1;
+                    """,
+                    (sensor_id,),
+                )
+                row = await cur.fetchone()
+
+        return row[0] if row else None
+
+    async def mark_weather_range_enriched(
+        self, sensor_id: int, start: datetime, end: datetime
+    ) -> int:
+        """Mark existing rows as checked after the provider fetch completed successfully."""
+        if self.pool is None:
+            raise RuntimeError("Database pool is not initialized for weather collection.")
+
+        async with self.pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE public.measures
+                        SET weather_enrichment_version = 1
+                        WHERE sensor_id = %s
+                          AND time >= %s
+                          AND time <= %s
+                          AND weather_enrichment_version IS DISTINCT FROM 1;
+                        """,
+                        (sensor_id, start.replace(tzinfo=None), end.replace(tzinfo=None)),
+                    )
+                    updated = cur.rowcount
+
+        return updated
+
+    async def insert_weather_measures(
+        self, sensor_id: int, measures: List[dict]
+    ) -> int:
+        """Upsert provider observations without touching the BLE ingestion queue."""
         if not measures:
             return 0
         if self.pool is None:
@@ -235,20 +279,71 @@ class Database:
         query = """
             INSERT INTO public.measures (
                 time, sensor_id, temperature, humidity, battery_raw,
-                precipitation, solar_radiation, wind_speed
+                precipitation, solar_radiation, wind_speed,
+                wind_direction, wind_speed_10m, wind_speed_30m, wind_gust_speed,
+                atmospheric_pressure, sun_duration_minutes, solar_direct_radiation,
+                grass_temperature, bare_soil_temperature, soil_temperature_5cm,
+                soil_temperature_10cm, soil_temperature_20cm, soil_temperature_50cm,
+                provider_quality_flags, weather_enrichment_version
             )
-            VALUES (%s, %s, %s, %s, NULL, %s, %s, %s)
+            VALUES (
+                %s, %s, %s, %s, NULL,
+                %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, %s, %s,
+                %s, %s, %s,
+                %s, 1
+            )
             ON CONFLICT (sensor_id, time) DO UPDATE SET
                 temperature = EXCLUDED.temperature,
                 humidity = EXCLUDED.humidity,
                 precipitation = COALESCE(EXCLUDED.precipitation, measures.precipitation),
                 solar_radiation = COALESCE(EXCLUDED.solar_radiation, measures.solar_radiation),
-                wind_speed = COALESCE(EXCLUDED.wind_speed, measures.wind_speed);
+                wind_speed = COALESCE(EXCLUDED.wind_speed, measures.wind_speed),
+                wind_direction = COALESCE(EXCLUDED.wind_direction, measures.wind_direction),
+                wind_speed_10m = COALESCE(EXCLUDED.wind_speed_10m, measures.wind_speed_10m),
+                wind_speed_30m = COALESCE(EXCLUDED.wind_speed_30m, measures.wind_speed_30m),
+                wind_gust_speed = COALESCE(EXCLUDED.wind_gust_speed, measures.wind_gust_speed),
+                atmospheric_pressure = COALESCE(EXCLUDED.atmospheric_pressure, measures.atmospheric_pressure),
+                sun_duration_minutes = COALESCE(EXCLUDED.sun_duration_minutes, measures.sun_duration_minutes),
+                solar_direct_radiation = COALESCE(EXCLUDED.solar_direct_radiation, measures.solar_direct_radiation),
+                grass_temperature = COALESCE(EXCLUDED.grass_temperature, measures.grass_temperature),
+                bare_soil_temperature = COALESCE(EXCLUDED.bare_soil_temperature, measures.bare_soil_temperature),
+                soil_temperature_5cm = COALESCE(EXCLUDED.soil_temperature_5cm, measures.soil_temperature_5cm),
+                soil_temperature_10cm = COALESCE(EXCLUDED.soil_temperature_10cm, measures.soil_temperature_10cm),
+                soil_temperature_20cm = COALESCE(EXCLUDED.soil_temperature_20cm, measures.soil_temperature_20cm),
+                soil_temperature_50cm = COALESCE(EXCLUDED.soil_temperature_50cm, measures.soil_temperature_50cm),
+                provider_quality_flags = COALESCE(EXCLUDED.provider_quality_flags, measures.provider_quality_flags),
+                weather_enrichment_version = 1;
         """
-        bindings = [
-            (timestamp, sensor_id, temperature, humidity, precipitation, solar, wind)
-            for timestamp, temperature, humidity, precipitation, solar, wind in measures
-        ]
+        bindings = []
+        for measure in measures:
+            values = [
+                measure["time"],
+                sensor_id,
+                measure["temperature"],
+                measure["humidity"],
+                measure.get("precipitation"),
+                measure.get("solar_radiation"),
+                measure.get("wind_speed"),
+                measure.get("wind_direction"),
+                measure.get("wind_speed_10m"),
+                measure.get("wind_speed_30m"),
+                measure.get("wind_gust_speed"),
+                measure.get("atmospheric_pressure"),
+                measure.get("sun_duration_minutes"),
+                measure.get("solar_direct_radiation"),
+                measure.get("grass_temperature"),
+                measure.get("bare_soil_temperature"),
+                measure.get("soil_temperature_5cm"),
+                measure.get("soil_temperature_10cm"),
+                measure.get("soil_temperature_20cm"),
+                measure.get("soil_temperature_50cm"),
+            ]
+            quality_flags = measure.get("provider_quality_flags")
+            values.append(Jsonb(quality_flags) if quality_flags is not None else None)
+            bindings.append(tuple(values))
 
         async with self.pool.connection() as conn:
             async with conn.transaction():

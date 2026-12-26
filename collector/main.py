@@ -188,6 +188,9 @@ async def main():
         else:
             logger.info("[UI] Web interface disabled (UI_ENABLED=false).")
 
+        if EXECUTION_MODE != "OFFLINE_SIMULATION":
+            await watchdog.prepare_startup_recovery()
+
         await scanner.start_scanning()
 
         if EXECUTION_MODE != "OFFLINE_SIMULATION":

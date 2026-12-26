@@ -150,3 +150,72 @@ code { border-radius: 4px; background: rgba(0,0,0,.06); padding: 2px 4px; }
 @media (max-width: 720px) {
   .assignment-effective { flex: 1; }
 }
+
+/* Dark theme follows the operating system/browser appearance preference. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --ink: #e6edf3;
+    --muted: #9aabba;
+    --line: #2a3948;
+    --surface: #151f2a;
+    --canvas: #0c131b;
+    --accent: #65c7bd;
+    --accent-soft: #183b3d;
+    --warning: #edc575;
+    --warning-soft: #3a2e1b;
+    --danger: #ff918b;
+    --danger-soft: #3b2327;
+  }
+
+  .button-quiet {
+    background: var(--surface);
+    color: var(--ink);
+  }
+  .button-quiet:hover { border-color: #526576; }
+  .pulse-dot { box-shadow: 0 0 0 4px rgba(101, 199, 189, .16); }
+  .metric-hint,
+  .cell-subtext,
+  .page-footer,
+  .login-footnote { color: #8494a4; }
+  .section-count { background: var(--surface); }
+  th { background: #1b2835; color: #a7b5c3; }
+  td { border-top-color: #263442; }
+  tbody tr:hover { background: #192733; }
+  .reading-temperature { color: #83cbe0; }
+  .raw-value { background: #202d39; }
+  .status-recent { color: #80d8b5; background: #17382f; }
+  .status-stale { color: #f0ca7c; background: #3a2e1b; }
+  .status-unknown { color: #aab7c4; background: #26333f; }
+  .table-footnote { color: #8494a4; }
+  .notice-warning { color: #f0ca7c; border-color: #5b4728; }
+  .notice-error { border-color: #63363a; }
+  .notice-success { color: #80d8b5; background: #17382f; border-color: #285844; }
+
+  .login-page {
+    background: radial-gradient(circle at 50% 0%, #183b3b, #0c131b 58%);
+  }
+  .login-card {
+    background: var(--surface);
+    box-shadow: 0 18px 55px rgba(0, 0, 0, .35);
+  }
+  .login-form input,
+  .assignment-input input {
+    color: var(--ink);
+    background: #0f1822;
+    border-color: #344555;
+  }
+  .login-form input::placeholder,
+  .assignment-input input::placeholder { color: #78899a; }
+  .login-form button:hover,
+  .button-primary:hover { background: #277f79; }
+  code { background: rgba(255, 255, 255, .09); }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+}

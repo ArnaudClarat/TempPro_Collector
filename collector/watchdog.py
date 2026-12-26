@@ -28,6 +28,7 @@ class Watchdog:
         self._manual_recovery_task: asyncio.Task | None = None
         self._last_manual_request_poll = 0.0
         self._last_manual_request_poll_error = 0.0
+        self._startup_recovery: dict[str, tuple[datetime, float]] = {}
 
     def record_live_packet(
         self,
@@ -40,6 +41,41 @@ class Watchdog:
         if sensor is not None:
             sensor.last_ble_received_at = received_at
             sensor.last_ble_received_monotonic = monotonic_time
+
+    async def prepare_startup_recovery(self) -> None:
+        mapping = await self.registry.load_mapping()
+        persisted_sensors = await self.db.get_last_timestamps_per_sensor()
+        persisted_by_ble_id = {s.ble_id: s for s in persisted_sensors}
+
+        now_utc = datetime.now(timezone.utc)
+        now_monotonic = time.monotonic()
+        self._startup_recovery.clear()
+
+        for sensor in mapping:
+            if not sensor.mac_address:
+                continue
+
+            persisted = persisted_by_ble_id.get(sensor.ble_id)
+            if persisted is None or persisted.history_cursor_timestamp is None:
+                continue
+
+            cursor = persisted.history_cursor_timestamp
+            last_received = persisted.last_ble_received_at or cursor
+
+            if last_received.tzinfo is None:
+                last_received = last_received.replace(tzinfo=timezone.utc)
+            else:
+                last_received = last_received.astimezone(timezone.utc)
+
+            age = max(0.0, (now_utc - last_received).total_seconds())
+
+            sensor.history_cursor_timestamp = cursor
+            sensor.last_measurement_time = persisted.last_measurement_time
+            sensor.last_ble_received_at = last_received
+            sensor.last_ble_received_monotonic = now_monotonic - age
+
+            if age > BLE_PACKET_TIMEOUT_SECONDS:
+                self._startup_recovery[sensor.ble_id] = (cursor, age)
 
     async def start_worker(self) -> None:
         """Recover a BLE sensor whenever no live packet has arrived for 60 seconds."""
@@ -58,53 +94,22 @@ class Watchdog:
             # Keep live BLE monitoring operational if the optional request table is not migrated yet.
             logging.exception("[WATCHDOG] Could not requeue interrupted manual requests.")
         mapping = await self.registry.load_mapping()
-        persisted_sensors = await self.db.get_last_timestamps_per_sensor()
-        persisted_by_ble_id = {sensor.ble_id: sensor for sensor in persisted_sensors}
-
-        now_utc = datetime.now(timezone.utc)
-        now_monotonic = time.monotonic()
 
         for sensor in mapping:
-            if not sensor.mac_address:
+            startup = self._startup_recovery.get(sensor.ble_id)
+            if startup is None:
                 continue
 
-            persisted = persisted_by_ble_id.get(sensor.ble_id)
-            if persisted is None:
-                # With no persisted history there is no cursor from which to recover.
-                # The first live packet will initialise the liveness monitor.
-                continue
-
-            if sensor.history_cursor_timestamp is None:
-                sensor.history_cursor_timestamp = persisted.history_cursor_timestamp
-            if sensor.last_measurement_time is None:
-                sensor.last_measurement_time = persisted.last_measurement_time
-
-            # A packet may already have arrived between scanner startup and this DB
-            # query. Never overwrite that newer in-memory reception timestamp.
-            if sensor.last_ble_received_monotonic is None:
-                last_received_at = (
-                    persisted.last_ble_received_at
-                    or persisted.history_cursor_timestamp
-                )
-                age_seconds = max(
-                    0.0,
-                    (now_utc - last_received_at).total_seconds(),
-                )
-                sensor.last_ble_received_at = last_received_at
-                sensor.last_ble_received_monotonic = now_monotonic - age_seconds
-
-            age_seconds = max(
-                0.0,
-                now_monotonic - sensor.last_ble_received_monotonic,
+            cursor, age = startup
+            logging.warning(
+                "[WATCHDOG] Startup gap detected for %s (%s): %.1fs.",
+                sensor.location.name if sensor.location else "Unassigned",
+                sensor.ble_id,
+                age,
             )
-            if age_seconds > BLE_PACKET_TIMEOUT_SECONDS:
-                logging.warning(
-                    "[WATCHDOG] %s (%s) has received no BLE packet for %.1fs; recovery is due.",
-                    sensor.location.name if sensor.location else "Unassigned",
-                    sensor.ble_id,
-                    age_seconds,
-                )
-                await self.follow_up_history(sensor)
+            await self.follow_up_history(sensor, cursor_override=cursor)
+
+        self._startup_recovery.clear()
 
         try:
             while True:
@@ -494,7 +499,7 @@ class Watchdog:
             logging.info("[MANUAL RECOVERY] Request %s completed: %s", request_id, result)
             await self._set_manual_recovery_status(request_id, "completed", result)
 
-    async def _fetch_history(self, sensor: Sensor) -> None:
+    async def _fetch_history(self, sensor: Sensor, cursor_override: datetime | None = None) -> None:
         """Fetch missing ThermoPro flash history and enqueue original observations."""
         from pytp357s.fetcher import process_devices
 
@@ -512,7 +517,7 @@ class Watchdog:
             )
             return
 
-        cursor = sensor.history_cursor_timestamp
+        cursor = (cursor_override if cursor_override is not None else sensor.history_cursor_timestamp)
         if cursor is None:
             logging.warning(
                 "[RECOVERY] Skipping %s: no persisted measurement timestamp is available.",
@@ -560,6 +565,7 @@ class Watchdog:
                         self.ble_scanner.bleak_scanner
                         if self.ble_scanner else None
                     ),
+                    connect_timeout=60,
                 )
         except Exception as fetch_error:
             logging.warning(
@@ -643,10 +649,10 @@ class Watchdog:
             sensor.ble_id,
         )
 
-    async def _run_history_catchup(self, sensor: Sensor) -> None:
+    async def _run_history_catchup(self, sensor: Sensor, cursor_override=None) -> None:
         attempt_started = self._last_catchup_attempt.get(sensor.ble_id, time.monotonic())
         try:
-            await self._fetch_history(sensor)
+            await self._fetch_history(sensor, cursor_override)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -664,7 +670,7 @@ class Watchdog:
                 self._last_catchup_attempt[sensor.ble_id] = time.monotonic()
             self._catchup_tasks.pop(sensor.ble_id, None)
 
-    async def follow_up_history(self, sensor: Sensor) -> None:
+    async def follow_up_history(self, sensor: Sensor, cursor_override=None) -> None:
         existing_task = self._catchup_tasks.get(sensor.ble_id)
         if existing_task and not existing_task.done():
             logging.debug("[WATCHDOG] Catchup already running for %s.", sensor.ble_id)
@@ -672,6 +678,6 @@ class Watchdog:
 
         self._last_catchup_attempt[sensor.ble_id] = time.monotonic()
         self._catchup_tasks[sensor.ble_id] = asyncio.create_task(
-            self._run_history_catchup(sensor),
+            self._run_history_catchup(sensor, cursor_override),
             name=f"history-catchup-{sensor.ble_id}",
         )
