@@ -62,6 +62,14 @@ class BleScanner:
 
         # Extract manufacturer payload (skip empty background advertisements safely)
         for manufacturer_id, payload in advertisement_data.manufacturer_data.items():
+            logger.debug(
+                "[BLE SNOOP] sensor=%s | manufacturer_id=0x%04X | payload=%s | len=%d",
+                device.name,
+                manufacturer_id,
+                payload.hex(" "),
+                len(payload),
+            )
+            
             arrival_time = datetime.now(timezone.utc)
             arrival_monotonic = time.monotonic()
 
