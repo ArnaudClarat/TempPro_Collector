@@ -29,6 +29,20 @@ async def assign_sensor_location(
     if any(ord(char) < 32 or ord(char) == 127 for char in location_name):
         raise ValueError("Location name contains control characters.")
 
+    if changed_by is not None:
+        if not isinstance(changed_by, str):
+            raise ValueError("changed_by must be a string or None.")
+
+        if any(ord(char) < 32 or ord(char) == 127 for char in changed_by):
+            raise ValueError("changed_by contains control characters.")
+
+        changed_by = changed_by.strip()
+
+        if not changed_by or len(changed_by) > 128:
+            raise ValueError(
+                "changed_by must contain between 1 and 128 characters."
+            )
+
     if pool is None or pool.closed:
         raise RuntimeError("Assignment database pool is unavailable.")
 
@@ -157,7 +171,7 @@ async def assign_sensor_location(
                                 previous_location_id,
                                 location_id,
                                 effective_at,
-                                changed_by[:128],
+                                changed_by,
                             ),
                         )
 

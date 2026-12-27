@@ -5,7 +5,7 @@ import logging
 import math
 from datetime import datetime, timezone
 
-from config import EXECUTION_MODE
+from config import PERSISTENCE_MODE
 from models import Sensor, Measure
 
 
@@ -79,8 +79,10 @@ class Watchdog:
 
     async def start_worker(self) -> None:
         """Recover a BLE sensor whenever no live packet has arrived for 60 seconds."""
-        if EXECUTION_MODE == "OFFLINE_SIMULATION":
-            logging.info("[WATCHDOG] Watchdog not running in offline simulation.")
+        if PERSISTENCE_MODE != "HEAVY":
+            logging.info(
+                "[WATCHDOG] Watchdog disabled in LIGHT persistence mode."
+            )
             return
 
         logging.info(

@@ -3,9 +3,15 @@ from typing import List, Optional
 from psycopg_pool import AsyncConnectionPool
 from psycopg import AsyncConnection, Error
 from psycopg.types.json import Jsonb
+from psycopg.conninfo import make_conninfo
 from datetime import timezone, datetime, timedelta
 
-from config import EXECUTION_MODE, DB_CHUNK_SIZE, DB_INSERT_INTERVAL_SECONDS
+from config import (
+    EXECUTION_MODE,
+    PERSISTENCE_MODE,
+    DB_CHUNK_SIZE,
+    DB_INSERT_INTERVAL_SECONDS
+)
 from models import Measure, Sensor, Location
 from assignment_service import assign_sensor_location as persist_sensor_location
 
@@ -30,9 +36,8 @@ class Database:
         """
         Initializes the asynchronous PostgreSQL connection pool if required by the execution mode.
         """
-        if EXECUTION_MODE == "OFFLINE_SIMULATION":
-            logging.info("[DATABASE] OFFLINE_SIMULATION active. Bypassing connection pool initialization.")
-            return
+        if PERSISTENCE_MODE != "HEAVY":
+            raise RuntimeError("PostgreSQL is unavailable when PERSISTENCE_MODE is LIGHT.")
 
         user = os.getenv("PG_USER")
         password = os.getenv("PG_PASSWORD")
@@ -40,13 +45,31 @@ class Database:
         port = os.getenv("PG_PORT", "5432")
         name = os.getenv("PG_DB")
 
-        url = f"postgresql://{user}:{password}@{host}:{port}/{name}"
-        logging.info(f"[DATABASE] Initializing pool connection to: postgresql://{user}@{host}:{port}/{name}")
-
-        self.pool = AsyncConnectionPool(conninfo=url, min_size=1, max_size=2, open=False)
+        conninfo = make_conninfo(
+            host=host,
+            port=port,
+            dbname=name,
+            user=user,
+            password=password,
+        )
+        
+        logging.info(
+            "[DATABASE] Initializing pool connection to: %s@%s:%s/%s",
+            user,
+            host,
+            port,
+            name,
+        )
+        
+        self.pool = AsyncConnectionPool(
+            conninfo=conninfo,
+            min_size=1,
+            max_size=2,
+            open=False,
+        )
         await self.pool.open()
         await self.pool.wait()
-        logging.info(f"[DATABASE] Connected to TimescaleDB pool in [{EXECUTION_MODE}] mode.")
+        logging.info(f"[DATABASE] Connected to TimescaleDB pool in [%s] mode.", PERSISTENCE_MODE)
 
         try:
             await self.registry.load_mapping()
@@ -68,55 +91,69 @@ class Database:
         Inserts a batch of Measure objects into the database, or simulates
         the insertion depending on the APP_EXECUTION_MODE value.
         """
+        if PERSISTENCE_MODE != "HEAVY":
+            raise RuntimeError("Measurement persistence requires PERSISTENCE_MODE=HEAVY.")
         if not buffer:
             return
 
         bindings_matrix = []
-        for m in buffer:
-            sensor_id = (
-                m.sensor.db_id
-                if m.sensor and getattr(m.sensor, "db_id", None) is not None
-                else m.sensor_id
-            )
+        # Resolve the canonical BLE identity inside the PostgreSQL adapter.
+        # SQLite's numeric primary keys are private to the local catalogue and
+        # must never be reused as PostgreSQL foreign keys.
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                for m in buffer:
+                    ble_id = (
+                        m.ble_id
+                        or (m.sensor.ble_id if m.sensor is not None else None)
+                    )
+                    if not ble_id:
+                        raise ValueError(
+                            f"Measure at {m.time} has no canonical BLE ID."
+                        )
+                    mac_address = (
+                        m.sensor.mac_address
+                        if m.sensor is not None else None
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO public.sensors (ble_id, mac_address)
+                        VALUES (%s, %s)
+                        ON CONFLICT (ble_id) DO UPDATE
+                        SET mac_address = COALESCE(
+                            EXCLUDED.mac_address, public.sensors.mac_address
+                        )
+                        RETURNING id;
+                        """,
+                        (ble_id.strip().upper(), mac_address),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        raise RuntimeError(
+                            f"Could not resolve PostgreSQL sensor for {ble_id}."
+                        )
+                    sensor_id = row[0]
 
-            if sensor_id is None:
-                logging.warning(f"[DATABASE] Integrity violation: Measure at {m.time} lacks any valid sensor reference.")
-                raise ValueError(f"Measure at {m.time} has no associated sensor ID.")
+                    measure_time = m.time
+                    if measure_time.tzinfo is not None and measure_time.utcoffset() is not None:
+                        measure_time = measure_time.astimezone(timezone.utc).replace(tzinfo=None)
 
-            measure_time = m.time
-            if measure_time.tzinfo is not None and measure_time.utcoffset() is not None:
-                measure_time = measure_time.astimezone(timezone.utc).replace(tzinfo=None)
+                    received_at = m.received_at
+                    if received_at is not None:
+                        if received_at.tzinfo is None or received_at.utcoffset() is None:
+                            received_at = received_at.replace(tzinfo=timezone.utc)
+                        else:
+                            received_at = received_at.astimezone(timezone.utc)
 
-            received_at = m.received_at
-            if received_at is not None:
-                if received_at.tzinfo is None or received_at.utcoffset() is None:
-                    received_at = received_at.replace(tzinfo=timezone.utc)
-                else:
-                    received_at = received_at.astimezone(timezone.utc)
-
-            bindings_matrix.append((
-                measure_time,
-                received_at,
-                sensor_id,
-                m.temperature,
-                m.humidity,
-                m.battery_raw,
-                m,
-            ))
-
-        # Routing logic for simulation and offline modes
-        if EXECUTION_MODE in ("OFFLINE_SIMULATION", "MOCK_INSERT", "SENSORS_ONLY"):
-            for i in range(0, len(bindings_matrix), DB_CHUNK_SIZE):
-                chunk = bindings_matrix[i:i + DB_CHUNK_SIZE]
-                samples = [
-                    f"('{t.strftime('%Y-%m-%d %H:%M:%S')}', {s}, {temp}, {hum}, {bat})"
-                    for t, _received_at, s, temp, hum, bat, _measure in chunk[:3]
-                ]
-                preview = ", ".join(samples) + (f", ... (+ {len(chunk) - 3} rows)" if len(chunk) > 3 else "")
-                logging.info(f"[DB MOCK] Simulated chunk {i // DB_CHUNK_SIZE + 1} ({len(chunk)} rows) preview: {preview}")
-                if i + DB_CHUNK_SIZE < len(bindings_matrix):
-                    await asyncio.sleep(DB_INSERT_INTERVAL_SECONDS)
-            return
+                    bindings_matrix.append((
+                        measure_time,
+                        received_at,
+                        sensor_id,
+                        m.temperature,
+                        m.humidity,
+                        m.battery_raw,
+                        m,
+                    ))
 
         query = """
             INSERT INTO measures (
@@ -443,7 +480,7 @@ class Database:
         Retrieves the latest measurement timestamp for each sensor
         and returns a list of Sensor objects.
         """
-        if EXECUTION_MODE == "OFFLINE_SIMULATION" or self.pool is None:
+        if PERSISTENCE_MODE != "HEAVY" or self.pool is None:
             # Simulated environment fallback: bypass structural SQL query execution
             return []
 

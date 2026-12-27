@@ -1,14 +1,24 @@
-import sys, time, asyncio, logging
+import sys, time, asyncio, logging, signal
 from datetime import datetime, timezone
 from bleak import BleakScanner
 from typing import Optional
 
 from config import (
     EXECUTION_MODE,
+    PERSISTENCE_MODE,
     CURRENT_LOG_LEVEL,
+    LOCAL_DB_PATH,
     UI_ENABLED,
     UI_PORT,
     AGROMET_ENABLED,
+    APP_MODE,
+    HEATING_ENGINE_MODE,
+    HEATING_ROOM_SETPOINTS,
+    HEATING_HYSTERESIS_C,
+    HEATING_CONFIRMATION_MAX_GAP_SECONDS,
+    HEATING_EVALUATION_INTERVAL_SECONDS,
+    HEATING_SENSOR_STALE_SECONDS,
+    COOLING_ACTUATION_ENABLED,
 )
 from decoder import MeasureParser
 from db import Database
@@ -16,6 +26,8 @@ from mapping import SensorRegistry
 from watchdog import Watchdog
 from interface import supervise_interface
 from weather import IRMCollector, AgrometCollector
+from local_db import LocalSensorDatabase
+from heating_engine import HeatingEngine
 
 logging.basicConfig(
     level=CURRENT_LOG_LEVEL,
@@ -25,13 +37,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger("collector")
 
+local_database = LocalSensorDatabase(LOCAL_DB_PATH)
 database = Database()
-sensor_registry = SensorRegistry(database)
+sensor_registry = SensorRegistry(local_database)
 measure_parser = MeasureParser(sensor_registry)
 watchdog = Watchdog(database, sensor_registry)
 
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+heating_engine = HeatingEngine(
+    app_mode=APP_MODE,
+    mode=HEATING_ENGINE_MODE,
+    room_setpoints=HEATING_ROOM_SETPOINTS,
+    hysteresis_c=HEATING_HYSTERESIS_C,
+    confirmation_max_gap_seconds=HEATING_CONFIRMATION_MAX_GAP_SECONDS,
+    evaluation_interval_seconds=HEATING_EVALUATION_INTERVAL_SECONDS,
+    stale_seconds=HEATING_SENSOR_STALE_SECONDS,
+    cooling_actuation_enabled=COOLING_ACTUATION_ENABLED,
+)
+
+measure_parser.add_measurement_listener(
+    heating_engine.on_measurement
+)
 
 class BleScanner:
     def __init__(self):
@@ -79,22 +104,20 @@ class BleScanner:
 
             watchdog.record_live_packet(ble_id, arrival_time, arrival_monotonic)
 
-            if EXECUTION_MODE == "OFFLINE_SIMULATION":
-                # Direct streaming to stdout for standalone local validation
-                decoded = measure_parser.decode_tp357(manufacturer_id, payload)
-                logger.info(f"[OFFLINE TEST] Sensor: {ble_id} | Temp: {decoded['temperature']}°C | Hum: {decoded['humidity']}%")
-            else:
-                # Production pipeline: forward raw packet to the async decoder queue
-                packet = {
-                    "ble_id": ble_id,
-                    "manufacturer_id": manufacturer_id,
-                    "mac_address": mac_address,
-                    "payload": payload,
-                    "time": arrival_time,
-                    "monotonic_time": arrival_monotonic
-                }
-                logger.info(f"[CALLBACK] Verified packet captured for sensor: {ble_id} -> Pushing to decoder queue.")
-                measure_parser.raw_data_queue.put_nowait(packet)
+            packet = {
+                "ble_id": ble_id,
+                "manufacturer_id": manufacturer_id,
+                "mac_address": mac_address,
+                "payload": payload,
+                "time": arrival_time,
+                "monotonic_time": arrival_monotonic,
+            }
+
+            logger.debug(
+                "[CALLBACK] BLE packet captured for sensor %s.",
+                ble_id,
+            )
+            measure_parser.raw_data_queue.put_nowait(packet)
 
     async def start_scanning(self) -> None:
         """
@@ -118,12 +141,15 @@ async def main():
     Main pipeline entrypoint provisioning pools and background streaming threads.
     """
 
-    logger.info(f"[SYSTEM] Active mode : [{EXECUTION_MODE}] (Ctrl+C to terminate)")
-
+    logger.info(
+        "[SYSTEM] Persistence mode: [%s] (Ctrl+C to terminate)",
+        PERSISTENCE_MODE,
+    )
     db_worker_task = None
     decoder_task = None
     watchdog_task = None
     ui_task = None
+    heating_task = None
     weather_tasks = []
     stop_event = asyncio.Event()
 
@@ -135,36 +161,80 @@ async def main():
         stop_event.set()
 
     loop = asyncio.get_running_loop()
-    if sys.platform != "win32":
-        import signal
-        loop.add_signal_handler(signal.SIGINT, ask_for_shutdown)
-        loop.add_signal_handler(signal.SIGTERM, ask_for_shutdown)
+    if sys.platform == "win32":
+        def windows_signal_handler(signum, frame):
+            logger.warning("[SYSTEM] Windows signal received: %s", signum)
+            loop.call_soon_threadsafe(ask_for_shutdown)
+    
+        signal.signal(signal.SIGINT, windows_signal_handler)
+        signal.signal(signal.SIGTERM, windows_signal_handler)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, windows_signal_handler)
 
     def handle_task_result(t: asyncio.Task):
-            if not t.cancelled() and t.exception():
+        if not t.cancelled() and t.exception():
+            logger.error(
+                f"[TASK CRASH] Background task {t.get_name()} collapsed: {t.exception()}",
+                exc_info=t.exception()
+            )
+
+    async def cleanup_step(name, operation):
+        """Execute one shutdown operation without blocking the remaining cleanup."""
+        try:
+            await operation()
+            logger.info("[SHUTDOWN] %s: stopped.", name)
+        except Exception:
+            logger.exception("[SHUTDOWN] %s: shutdown failed.", name)
+
+    async def cancel_background_task(name, task):
+        """Cancel and await a background task, reporting unexpected failures."""
+        if task is None:
+            return
+
+        task.cancel()
+        results = await asyncio.gather(task, return_exceptions=True)
+
+        for result in results:
+            if isinstance(result, Exception) and not isinstance(
+                result, asyncio.CancelledError
+            ):
                 logger.error(
-                    f"[TASK CRASH] Background task {t.get_name()} collapsed: {t.exception()}",
-                    exc_info=t.exception()
+                    "[SHUTDOWN] %s: task ended with an error: %s",
+                    name,
+                    result,
+                    exc_info=(type(result), result, result.__traceback__),
                 )
+
+        logger.info("[SHUTDOWN] %s: task terminated.", name)
+
     try:
-        if EXECUTION_MODE != "OFFLINE_SIMULATION":
+        await local_database.open()
+
+        await sensor_registry.load_mapping()
+        await sensor_registry.schedule_pending_mapping_refreshes()
+
+        if PERSISTENCE_MODE == "HEAVY":
             database.registry = sensor_registry
-
             await database.get_conn()
-            await sensor_registry.load_mapping()
-            await sensor_registry.schedule_pending_mapping_refreshes()
 
+            # The decoder and watchdog publish persistence work to the same
+            # independent PostgreSQL consumer.  The queue is deliberately not
+            # created or consumed in LIGHT mode.
             measure_parser.database_queue = database.db_queue
             watchdog.database_queue = database.db_queue
-    
-            # Concurrently fire pipeline background processing threads
-            db_worker_task = asyncio.create_task(database.db_worker())
-            decoder_task = asyncio.create_task(measure_parser.decoder_loop())
-    
+            db_worker_task = asyncio.create_task(
+                database.db_worker(),
+                name="postgres-measurement-writer",
+            )
             db_worker_task.add_done_callback(handle_task_result)
-            decoder_task.add_done_callback(handle_task_result)
 
-        if EXECUTION_MODE == "FULL_PRODUCTION":
+            await watchdog.prepare_startup_recovery()
+            watchdog_task = asyncio.create_task(
+                watchdog.start_worker(),
+                name="ble-watchdog",
+            )
+            watchdog_task.add_done_callback(handle_task_result)
+
             weather_tasks.append(
                 asyncio.create_task(
                     IRMCollector(database).run(),
@@ -182,10 +252,16 @@ async def main():
                 task.add_done_callback(handle_task_result)
         elif AGROMET_ENABLED:
             logger.warning(
-                "[AGROMET] Collection is enabled but APP_EXECUTION_MODE is %s; "
-                "weather writes require FULL_PRODUCTION.",
-                EXECUTION_MODE,
+                "[AGROMET] Collection is enabled but PERSISTENCE_MODE is %s; "
+                "weather writes require HEAVY persistence.",
+                PERSISTENCE_MODE,
             )
+
+        decoder_task = asyncio.create_task(
+            measure_parser.decoder_loop(),
+            name="ble-decoder",
+        )
+        decoder_task.add_done_callback(handle_task_result)
 
         if UI_ENABLED:
             ui_task = asyncio.create_task(
@@ -196,15 +272,17 @@ async def main():
         else:
             logger.info("[UI] Web interface disabled (UI_ENABLED=false).")
 
-        if EXECUTION_MODE != "OFFLINE_SIMULATION":
-            await watchdog.prepare_startup_recovery()
+        if HEATING_ENGINE_MODE != "DISABLED":
+            heating_task = asyncio.create_task(
+                heating_engine.run(),
+                name="heating-engine",
+            )
+            heating_task.add_done_callback(handle_task_result)
 
-        await scanner.start_scanning()
-
-        if EXECUTION_MODE != "OFFLINE_SIMULATION":
-            watchdog_task = asyncio.create_task(watchdog.start_worker())
-            watchdog_task.add_done_callback(handle_task_result)
-
+        if APP_MODE == "PRODUCTION":
+            await scanner.start_scanning()
+        else:
+            logger.info("[BLE] Physical scanning disabled in SIMULATION mode.")
         await stop_event.wait()
 
     except KeyboardInterrupt:
@@ -217,37 +295,57 @@ async def main():
         # Stop the Web interface first, before tearing down shared services.
         logger.info("[SYSTEM] Shutdown instruction detected. Tearing down background tasks...")
 
-        if ui_task is not None:
-            ui_task.cancel()
-            await asyncio.gather(ui_task, return_exceptions=True)
+        await cleanup_step("BLE scanner", scanner.stop_scanning)
+        await cancel_background_task("Web interface", ui_task)
 
         for task in weather_tasks:
-            task.cancel()
-        if weather_tasks:
-            await asyncio.gather(*weather_tasks, return_exceptions=True)
-
-        if scanner is not None:
-            await scanner.stop_scanning()
+            await cancel_background_task(
+                task.get_name(),
+                task,
+            )
 
         if watchdog_task is not None:
-            watchdog_task.cancel()
-            await asyncio.gather(watchdog_task, return_exceptions=True)
-            await watchdog.stop()
+            await cleanup_step("Watchdog", watchdog.stop)
 
         if decoder_task is not None:
-            await measure_parser.raw_data_queue.join()
             decoder_task.cancel()
+            try:
+                await asyncio.wait_for(measure_parser.raw_data_queue.join(), timeout=10)
+                logger.info("[SHUTDOWN] Decoder queue drained.")
+            except TimeoutError:
+                logger.warning("[SHUTDOWN] Decoder queue timeout; pending measurements may be lost.")
             await asyncio.gather(decoder_task, return_exceptions=True)
 
+        await cancel_background_task("Decoder", decoder_task)
+
+        await cancel_background_task("Heating engine", heating_task)
+        
         if db_worker_task is not None:
-            await database.db_queue.join()
-            db_worker_task.cancel()
-            await asyncio.gather(db_worker_task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(database.db_queue.join(), timeout=30)
+            except TimeoutError:
+                logger.warning("[SYSTEM] Persistence queue timeout; pending writes may be lost.")
 
-        await sensor_registry.cancel_scheduled_refreshes()
+        await cancel_background_task(
+            "PostgreSQL writer",
+            db_worker_task,
+        )
+        
+        await cleanup_step(
+            "Scheduled mapping refreshes",
+            sensor_registry.cancel_scheduled_refreshes,
+        )
 
-        if EXECUTION_MODE != "OFFLINE_SIMULATION":
-            await database.close_db()
+        if PERSISTENCE_MODE == "HEAVY":
+            await cleanup_step(
+                "PostgreSQL",
+                database.close_db,
+            )
+
+        await cleanup_step(
+            "Local SQLite",
+            local_database.close_db,
+        )
             
         logger.info("Subsystems terminated cleanly.")
 
@@ -255,4 +353,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        pass
+        print("[SYSTEM] Application interrupted.", flush=True)

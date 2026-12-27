@@ -1,23 +1,52 @@
-import struct
-import asyncio
-import logging
-import re
+import struct, asyncio, logging, re, inspect
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Any
+from typing import Dict, Any, Callable
+from uuid import uuid4
 
 from models import Measure
-
+from measurement_event import MeasurementEvent
 
 class MeasureParser:
     def __init__(self, registry):
         self.raw_data_queue: asyncio.Queue = asyncio.Queue()
         self.database_queue: asyncio.Queue = None
         self.registry = registry
+        self._measurement_listeners: list[Callable[[MeasurementEvent], None]] = []
+        self.measurement_sink: Callable[[MeasurementEvent], Any] | None = None
+        self.persistence_error_count = 0
+        self.listener_error_count = 0
+
+    def set_measurement_sink(self, sink: Callable[[MeasurementEvent], Any] | None) -> None:
+        """Configure an optional measurement persistence sink."""
+        self.measurement_sink = sink
+
+    def add_measurement_listener(self, listener: Callable[[MeasurementEvent], None]) -> None:
+        """Register an in-memory measurement observer."""
+        if listener not in self._measurement_listeners:
+            self._measurement_listeners.append(listener)
+
+    def remove_measurement_listener(self, listener: Callable[[MeasurementEvent], None]) -> None:
+        if listener in self._measurement_listeners:
+            self._measurement_listeners.remove(listener)
+
+    def _publish_measurement(self, event: MeasurementEvent) -> None:
+        """Notify listeners independently; one failure must not block others."""
+        for listener in tuple(self._measurement_listeners):
+            try:
+                listener(event)
+            except Exception:
+                self.listener_error_count += 1
+                logging.exception("[DECODER] Measurement listener failed.")
 
     def _decode_tp357s(self, manufacturer_id: int, payload: bytes) -> Dict[str, Any]:
         """Decode a ThermoPro TP357S manufacturer-data payload."""
-        raw = struct.pack("<H4s", manufacturer_id, payload)
-        temp_raw, humidity, battery_raw = struct.unpack("=hBB", raw[1:5])
+        if len(payload) != 5:
+            raise ValueError(
+                f"Expected 5 bytes in TP357S payload, received {len(payload)}."
+            )
+        
+        raw = struct.pack("<H", manufacturer_id) + payload
+        temp_raw, humidity, battery_raw = struct.unpack("<hBB", raw[1:5])
 
         return {
             "temperature": temp_raw / 10,
@@ -59,9 +88,6 @@ class MeasureParser:
         """Decode validated advertisements and enqueue every measurement directly."""
         logging.info("[DECODER] Asynchronous worker pipeline initialized.")
 
-        if self.database_queue is None:
-            raise RuntimeError("Database queue is not configured for the BLE decoder.")
-
         try:
             while True:
                 packet = await self.raw_data_queue.get()
@@ -100,7 +126,40 @@ class MeasureParser:
                         measure.temperature,
                         measure.humidity,
                     )
-                    await self.database_queue.put(measure)
+                    event = MeasurementEvent(
+                        event_id=str(uuid4()),
+                        sensor_id=sensor.db_id,
+                        ble_id=str(ble_id).upper(),
+                        room_id=(
+                            sensor.location.db_id
+                            if sensor.location is not None
+                            else None
+                        ),
+                        room_name=(
+                            sensor.location.name
+                            if sensor.location is not None
+                            else None
+                        ),
+                        temperature=measure.temperature,
+                        humidity=measure.humidity,
+                        measured_at=measure.time,
+                        received_at=measure.received_at,
+                        origin="LIVE",
+                        battery=measure.battery_raw,
+                    )
+                    
+                    self._publish_measurement(event)
+
+                    if self.measurement_sink is not None:
+                        try:
+                            result = self.measurement_sink(event)
+                            if inspect.isawaitable(result):
+                                await result
+                        except Exception:
+                            self.persistence_error_count += 1
+                            logging.exception("[DECODER] Measurement persistence failed.")
+                    elif self.database_queue is not None:
+                        await self.database_queue.put(measure)
 
                 except Exception:
                     logging.exception("[DECODER] Failed to decode or enqueue BLE packet.")
